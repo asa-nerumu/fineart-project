@@ -1,0 +1,1442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>—</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background-color: #eae9e4;
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+  #stamp, #audio-toggle {
+    position: fixed;
+    bottom: 18px;
+    font: 10px/1.4 "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    color: rgba(28, 28, 26, 0.44);
+    letter-spacing: 0.05em;
+  }
+  #stamp {
+    left: 22px;
+    pointer-events: none;
+  }
+  #audio-toggle {
+    right: 22px;
+    background: none;
+    border: none;
+    padding: 4px 2px;
+    cursor: pointer;
+    transition: color 0.2s ease;
+  }
+  #audio-toggle:hover {
+    color: rgba(28, 28, 26, 0.85);
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="stamp"></div>
+<button id="audio-toggle" type="button" aria-label="Toggle sound">SOUND: OFF</button>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gl');
+  const stampEl = document.getElementById('stamp');
+  const audioBtn = document.getElementById('audio-toggle');
+  const gl = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: false });
+  if (!gl) {
+    stampEl.textContent = 'WebGL unavailable';
+    return;
+  }
+
+  const BG_R = 234 / 255, BG_G = 233 / 255, BG_B = 228 / 255;
+  const KEY_VISITS = '__m3d_mono_visits__';
+  const KEY_LAST_ARCH = '__m3d_mono_last_arch__';
+
+  // 1. 同一ブラウザでの閲覧回数と前回アーキタイプの読み取り
+  let visits = 0;
+  let lastArch = -1;
+  try {
+    const rawV = localStorage.getItem(KEY_VISITS);
+    visits = rawV ? parseInt(rawV, 10) : 0;
+    if (Number.isNaN(visits) || visits < 0) visits = 0;
+    localStorage.setItem(KEY_VISITS, String(visits + 1));
+
+    const rawA = localStorage.getItem(KEY_LAST_ARCH);
+    lastArch = rawA !== null ? parseInt(rawA, 10) : -1;
+  } catch (_) {
+    visits = 0;
+    lastArch = -1;
+  }
+
+  // 2. この瞬間固有のシード値生成（Mulberry32）
+  const now = Date.now();
+  const perf = Math.floor((performance.now() || 0) * 10000);
+  let seed = (now ^ (perf * 2654435761) ^ (visits * 2246822519)) >>> 0;
+  const seedHex = seed.toString(16).toUpperCase().padStart(8, '0');
+
+  function rand() {
+    seed |= 0;
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  function range(a, b) { return a + (b - a) * rand(); }
+
+  // 毎回前回と異なる彫刻系統を選択（全6種）
+  const ARCH_CODES = ['CL', 'VD', 'TT', 'ZG', 'TW', 'AR'];
+  let arch = Math.floor(rand() * ARCH_CODES.length);
+  if (arch === lastArch) {
+    arch = (arch + 1 + Math.floor(rand() * (ARCH_CODES.length - 1))) % ARCH_CODES.length;
+  }
+  try { localStorage.setItem(KEY_LAST_ARCH, String(arch)); } catch (_) {}
+
+  // 石材マテリアル（0: 石膏・ライムストーン, 1: コンクリート・安山岩, 2: 玄武岩・黒鉛）
+  const matType = Math.floor(rand() * 3);
+  const MAT_CODES = ['L', 'C', 'B'];
+  stampEl.textContent = `${now} / ${ARCH_CODES[arch]}${MAT_CODES[matType]}-${seedHex}`;
+
+  const wear = Math.min(visits * 0.028, 0.58);
+
+  // =========================================================================
+  // 3. プロシージャル音響エンジン（Web Audio API / 外部ファイル不要）
+  // =========================================================================
+  const SoundEngine = (() => {
+    let ctx = null;
+    let masterGain = null;
+    let dryBus = null;
+    let wetBus = null;
+    let noiseBuffer = null;
+    let enabled = false;
+    let userMuted = false;
+    let lastCrumbleAt = 0;
+
+    // 石材ごとの音響プロファイル
+    const profiles = [
+      // 0: L (ライムストーン・石膏) - 乾いて脆い、高域寄りの砂塵と軽い亀裂
+      { crackFreq: [950, 2200], gritFreq: [1800, 4600], gritQ: 2.2, bodyFreq: 190, ringQ: 4.5, decayMul: 0.85 },
+      // 1: C (コンクリート・安山岩) - 中域に芯のある重い亀裂と乾いた塊の落下
+      { crackFreq: [520, 1450], gritFreq: [1100, 3200], gritQ: 1.8, bodyFreq: 135, ringQ: 3.2, decayMul: 1.05 },
+      // 2: B (玄武岩・黒鉛) - 硬質で冷たく、わずかにガラス質な倍音を持つ鋭い破砕
+      { crackFreq: [1300, 3400], gritFreq: [2200, 5800], gritQ: 3.4, bodyFreq: 240, ringQ: 9.0, decayMul: 1.15 }
+    ];
+    const prof = profiles[matType];
+
+    function updateLabel() {
+      audioBtn.textContent = enabled ? 'SOUND: ON' : 'SOUND: OFF';
+    }
+
+    function createNoiseBuffer(audioCtx) {
+      const sr = audioCtx.sampleRate;
+      const len = Math.floor(sr * 1.5);
+      const buf = audioCtx.createBuffer(1, len, sr);
+      const data = buf.getChannelData(0);
+      // わずかにピンク寄りの石材ノイズ
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + white * 0.029;
+        b1 = 0.985 * b1 + white * 0.032;
+        b2 = 0.950 * b2 + white * 0.048;
+        data[i] = (b0 + b1 + b2 + white * 0.45) * 0.65;
+      }
+      return buf;
+    }
+
+    // 美術館の石造空間を模した残響インパルス応答を動的生成
+    function createGalleryReverbIR(audioCtx) {
+      const sr = audioCtx.sampleRate;
+      const duration = 2.1;
+      const len = Math.floor(sr * duration);
+      const ir = audioCtx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = ir.getChannelData(ch);
+        let lp = 0;
+        for (let i = 0; i < len; i++) {
+          const t = i / len;
+          const env = Math.pow(1.0 - t, 3.4);
+          const white = (Math.random() * 2 - 1) * env;
+          // 距離減衰による高域の自然な吸収
+          lp = lp * 0.72 + white * 0.28;
+          d[i] = lp * 0.55;
+        }
+      }
+      return ir;
+    }
+
+    function init() {
+      if (ctx) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      ctx = new AudioCtx();
+
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -16;
+      comp.knee.value = 18;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.18;
+
+      masterGain = ctx.createGain();
+      masterGain.gain.value = 0.65;
+
+      dryBus = ctx.createGain();
+      dryBus.gain.value = 0.78;
+
+      wetBus = ctx.createGain();
+      wetBus.gain.value = 0.34;
+
+      const convolver = ctx.createConvolver();
+      convolver.buffer = createGalleryReverbIR(ctx);
+
+      const wetHp = ctx.createBiquadFilter();
+      wetHp.type = 'highpass';
+      wetHp.frequency.value = 180;
+
+      dryBus.connect(comp);
+      wetBus.connect(convolver);
+      convolver.connect(wetHp);
+      wetHp.connect(comp);
+      comp.connect(masterGain);
+      masterGain.connect(ctx.destination);
+
+      noiseBuffer = createNoiseBuffer(ctx);
+    }
+
+    function unlockFromGesture() {
+      if (userMuted) return;
+      init();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        ctx.resume().then(() => {
+          enabled = !userMuted && ctx.state === 'running';
+          updateLabel();
+        }).catch(() => {});
+      } else if (ctx.state === 'running') {
+        enabled = true;
+        updateLabel();
+      }
+    }
+
+    function toggle() {
+      init();
+      if (!ctx) return;
+      if (enabled) {
+        userMuted = true;
+        enabled = false;
+        if (masterGain) {
+          masterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.04);
+        }
+        updateLabel();
+      } else {
+        userMuted = false;
+        ctx.resume().then(() => {
+          enabled = true;
+          if (masterGain) {
+            masterGain.gain.setTargetAtTime(0.65, ctx.currentTime, 0.04);
+          }
+          updateLabel();
+        }).catch(() => {});
+      }
+    }
+
+    function setPaused(paused) {
+      if (!ctx) return;
+      if (paused) {
+        if (ctx.state === 'running') ctx.suspend().catch(() => {});
+      } else if (!userMuted && enabled) {
+        if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      }
+    }
+
+    function connectWithPan(node, panVal) {
+      const clampedPan = Math.max(-0.85, Math.min(0.85, panVal || 0));
+      if (typeof ctx.createStereoPanner === 'function') {
+        const panner = ctx.createStereoPanner();
+        panner.pan.value = clampedPan;
+        node.connect(panner);
+        panner.connect(dryBus);
+        panner.connect(wetBus);
+      } else {
+        node.connect(dryBus);
+        node.connect(wetBus);
+      }
+    }
+
+    // 自然剥離・微細亀裂音（石片が剥がれ砂がこぼれる音）
+    function playCrumble(pan, intensity, delaySec = 0) {
+      if (!enabled || !ctx || ctx.state !== 'running') return;
+      const nowMs = performance.now();
+      if (delaySec === 0 && nowMs - lastCrumbleAt < 58) return;
+      if (delaySec === 0) lastCrumbleAt = nowMs;
+
+      const t = ctx.currentTime + delaySec;
+      const amp = Math.min(0.28, (0.045 + intensity * 0.095) * (0.7 + Math.random() * 0.6));
+
+      // 1) 乾いた亀裂インパルス（ごく短い共振音）
+      const osc = ctx.createOscillator();
+      const oscGain = ctx.createGain();
+      const f0 = prof.crackFreq[0] + Math.random() * (prof.crackFreq[1] - prof.crackFreq[0]);
+      osc.type = matType === 2 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(90, f0 * 0.28), t + 0.022 * prof.decayMul);
+
+      oscGain.gain.setValueAtTime(0.0001, t);
+      oscGain.gain.linearRampToValueAtTime(amp * 0.55, t + 0.0018);
+      oscGain.gain.exponentialRampToValueAtTime(0.0001, t + (0.024 + Math.random() * 0.028) * prof.decayMul);
+
+      osc.connect(oscGain);
+      connectWithPan(oscGain, pan);
+      osc.start(t);
+      osc.stop(t + 0.08);
+
+      // 2) 剥離・砂塵ノイズ（バンドパスフィルター通過）
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuffer;
+      const offset = Math.random() * 1.1;
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(
+        prof.gritFreq[0] + Math.random() * (prof.gritFreq[1] - prof.gritFreq[0]),
+        t
+      );
+      bp.Q.value = prof.gritQ * (0.8 + Math.random() * 0.5);
+
+      const nGain = ctx.createGain();
+      const dur = (0.04 + Math.random() * 0.09) * prof.decayMul;
+      nGain.gain.setValueAtTime(0.0001, t);
+      nGain.gain.linearRampToValueAtTime(amp * 0.9, t + 0.004);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      src.connect(bp);
+      bp.connect(nGain);
+      connectWithPan(nGain, pan);
+      src.start(t, offset, dur + 0.02);
+    }
+
+    // クリック／タップによる直接破砕音（重い石の衝撃＋破片の連鎖崩落）
+    function playShatter(pan, shardCount) {
+      if (!enabled || !ctx || ctx.state !== 'running') return;
+      const t = ctx.currentTime;
+      const power = Math.min(1.0, 0.35 + shardCount / 28);
+
+      // 1) 石塊に響く低域の衝撃（ボディ鳴り）
+      const bodyOsc = ctx.createOscillator();
+      const bodyGain = ctx.createGain();
+      bodyOsc.type = 'sine';
+      bodyOsc.frequency.setValueAtTime(prof.bodyFreq * (0.9 + Math.random() * 0.25), t);
+      bodyOsc.frequency.exponentialRampToValueAtTime(42, t + 0.14 * prof.decayMul);
+
+      bodyGain.gain.setValueAtTime(0.0001, t);
+      bodyGain.gain.linearRampToValueAtTime(0.24 * power, t + 0.003);
+      bodyGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.18 * prof.decayMul);
+
+      bodyOsc.connect(bodyGain);
+      connectWithPan(bodyGain, pan);
+      bodyOsc.start(t);
+      bodyOsc.stop(t + 0.24);
+
+      // 2) 鋭い破断クラック音
+      const crackSrc = ctx.createBufferSource();
+      crackSrc.buffer = noiseBuffer;
+      const crackFilter = ctx.createBiquadFilter();
+      crackFilter.type = 'bandpass';
+      crackFilter.frequency.setValueAtTime(prof.crackFreq[1] * 0.9, t);
+      crackFilter.frequency.exponentialRampToValueAtTime(prof.crackFreq[0] * 0.55, t + 0.09);
+      crackFilter.Q.value = prof.ringQ * 0.45;
+
+      const crackGain = ctx.createGain();
+      crackGain.gain.setValueAtTime(0.0001, t);
+      crackGain.gain.linearRampToValueAtTime(0.32 * power, t + 0.002);
+      crackGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.11 * prof.decayMul);
+
+      crackSrc.connect(crackFilter);
+      crackFilter.connect(crackGain);
+      connectWithPan(crackGain, pan);
+      crackSrc.start(t, Math.random() * 0.8, 0.16);
+
+      // 3) 砕けた破片が時間差でこぼれ落ちる連鎖音（カスケード）
+      const echoDrops = Math.min(7, Math.max(3, Math.floor(shardCount * 0.35)));
+      for (let k = 0; k < echoDrops; k++) {
+        const delay = 0.035 + k * (0.032 + Math.random() * 0.045);
+        const dropPan = pan + (Math.random() - 0.5) * 0.35;
+        playCrumble(dropPan, power * (0.85 - k * 0.09), delay);
+      }
+    }
+
+    return { unlockFromGesture, toggle, setPaused, playCrumble, playShatter };
+  })();
+
+  audioBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    SoundEngine.toggle();
+  });
+
+  // =========================================================================
+  // 4. シェーダー（SDFアンビエントオクルージョン＋3種石材＋空洞裏面）
+  // =========================================================================
+  const vsSource = `
+    attribute vec3 a_pos;
+    attribute vec3 a_norm;
+    attribute float a_fade;
+    attribute float a_ao;
+
+    uniform mat4 u_mv;
+    uniform mat4 u_proj;
+
+    varying vec3 v_norm;
+    varying vec3 v_pos;
+    varying float v_fade;
+    varying float v_ao;
+
+    void main() {
+      vec4 mvPos = u_mv * vec4(a_pos, 1.0);
+      v_pos = mvPos.xyz;
+      v_norm = mat3(u_mv) * a_norm;
+      v_fade = a_fade;
+      v_ao = a_ao;
+      gl_Position = u_proj * mvPos;
+    }
+  `;
+
+  const fsSource = `
+    precision mediump float;
+
+    varying vec3 v_norm;
+    varying vec3 v_pos;
+    varying float v_fade;
+    varying float v_ao;
+
+    uniform vec3 u_bg;
+    uniform vec3 u_colDark;
+    uniform vec3 u_colMid;
+    uniform vec3 u_colLight;
+    uniform float u_specAmt;
+
+    void main() {
+      vec3 n = normalize(v_norm);
+      bool front = gl_FrontFacing;
+      if (!front) n = -n;
+
+      vec3 viewDir = normalize(-v_pos);
+
+      vec3 lKey  = normalize(vec3(0.46, 0.84, 0.54));
+      vec3 lFill = normalize(vec3(-0.76, -0.15, 0.45));
+      vec3 lRim  = normalize(vec3(0.12, -0.68, -0.72));
+
+      float diffKey  = max(dot(n, lKey), 0.0);
+      float diffFill = max(dot(n, lFill), 0.0);
+      float diffRim  = max(dot(n, lRim), 0.0);
+
+      vec3 hKey = normalize(lKey + viewDir);
+      float spec = pow(max(dot(n, hKey), 0.0), 22.0) * u_specAmt;
+      float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
+      float hemi = n.y * 0.5 + 0.5;
+
+      vec3 col;
+      if (front) {
+        float ao = mix(0.26, 1.0, clamp(v_ao, 0.0, 1.0));
+        float lit = clamp((0.10 + hemi * 0.16 + diffKey * 0.74 + diffFill * 0.22 + diffRim * 0.10) * ao, 0.0, 1.0);
+        col = mix(u_colDark, u_colMid, smoothstep(0.06, 0.55, lit));
+        col = mix(col, u_colLight, smoothstep(0.52, 0.98, lit));
+        col += vec3((spec + fresnel * 0.09) * ao);
+      } else {
+        vec3 inner = vec3(0.11, 0.11, 0.115);
+        float shade = 0.35 + diffKey * 0.45 + diffFill * 0.20;
+        col = inner * shade;
+      }
+
+      col = mix(col, u_bg, clamp(v_fade, 0.0, 1.0));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const locPos = gl.getAttribLocation(prog, 'a_pos');
+  const locNorm = gl.getAttribLocation(prog, 'a_norm');
+  const locFade = gl.getAttribLocation(prog, 'a_fade');
+  const locAo = gl.getAttribLocation(prog, 'a_ao');
+  const uMv = gl.getUniformLocation(prog, 'u_mv');
+  const uProj = gl.getUniformLocation(prog, 'u_proj');
+  const uBg = gl.getUniformLocation(prog, 'u_bg');
+  const uColDark = gl.getUniformLocation(prog, 'u_colDark');
+  const uColMid = gl.getUniformLocation(prog, 'u_colMid');
+  const uColLight = gl.getUniformLocation(prog, 'u_colLight');
+  const uSpecAmt = gl.getUniformLocation(prog, 'u_specAmt');
+
+  gl.uniform3f(uBg, BG_R, BG_G, BG_B);
+
+  if (matType === 0) {
+    gl.uniform3f(uColDark,  0.34, 0.345, 0.355);
+    gl.uniform3f(uColMid,   0.77, 0.765, 0.748);
+    gl.uniform3f(uColLight, 0.98, 0.975, 0.962);
+    gl.uniform1f(uSpecAmt,  0.08);
+  } else if (matType === 1) {
+    gl.uniform3f(uColDark,  0.18, 0.185, 0.192);
+    gl.uniform3f(uColMid,   0.46, 0.458, 0.448);
+    gl.uniform3f(uColLight, 0.72, 0.715, 0.702);
+    gl.uniform1f(uSpecAmt,  0.10);
+  } else {
+    gl.uniform3f(uColDark,  0.06, 0.062, 0.068);
+    gl.uniform3f(uColMid,   0.18, 0.182, 0.190);
+    gl.uniform3f(uColLight, 0.38, 0.382, 0.390);
+    gl.uniform1f(uSpecAmt,  0.18);
+  }
+
+  // =========================================================================
+  // 5. SDFプリミティブ＆6系統のプロシージャル彫刻ビルダー
+  // =========================================================================
+  function smin(a, b, k) {
+    const h = Math.max(k - Math.abs(a - b), 0.0) / k;
+    return Math.min(a, b) - h * h * k * 0.25;
+  }
+  function smax(a, b, k) { return -smin(-a, -b, k); }
+  function sdBox(x, y, z, bx, by, bz) {
+    const dx = Math.abs(x) - bx;
+    const dy = Math.abs(y) - by;
+    const dz = Math.abs(z) - bz;
+    const ox = Math.max(dx, 0), oy = Math.max(dy, 0), oz = Math.max(dz, 0);
+    return Math.hypot(ox, oy, oz) + Math.min(Math.max(dx, dy, dz), 0);
+  }
+  function sdRoundBox(x, y, z, bx, by, bz, r) {
+    return sdBox(x, y, z, bx - r, by - r, bz - r) - r;
+  }
+  function sdEllipsoid(x, y, z, rx, ry, rz) {
+    const k0 = Math.hypot(x / rx, y / ry, z / rz);
+    if (k0 < 1e-6) return -Math.min(rx, ry, rz);
+    const k1 = Math.hypot(x / (rx * rx), y / (ry * ry), z / (rz * rz));
+    return (k0 * (k0 - 1.0)) / k1;
+  }
+  function sdOctahedron(x, y, z, s) {
+    return (Math.abs(x) + Math.abs(y) + Math.abs(z) - s) * 0.57735027;
+  }
+  function sdCylZ(x, y, z, r, halfLen) {
+    const dxy = Math.hypot(x, y) - r;
+    const dz = Math.abs(z) - halfLen;
+    return Math.hypot(Math.max(dxy, 0), Math.max(dz, 0)) + Math.min(Math.max(dxy, dz), 0);
+  }
+  function rotY2(x, z, a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return [x * c - z * s, x * s + z * c];
+  }
+  function rotZ2(x, y, a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return [x * c - y * s, x * s + y * c];
+  }
+
+  function createSculptureSDF() {
+    const leanZ = range(-0.08, 0.08);
+    const leanX = range(-0.06, 0.06);
+    const strataOn = rand() < 0.35;
+    const strataFreq = range(14, 24);
+    const strataAmp = range(0.008, 0.016);
+
+    let shapeFn;
+
+    if (arch === 0) {
+      // CL: 裂かれたモノリス
+      const bx = range(0.56, 0.78);
+      const by = range(1.06, 1.28);
+      const bz = range(0.46, 0.68);
+      const taper = range(-0.14, 0.16);
+      const twist = range(-0.22, 0.22);
+
+      const planes = [];
+      const pCount = 2 + Math.floor(rand() * 2);
+      for (let i = 0; i < pCount; i++) {
+        let nx = range(-1, 1), ny = range(0.35, 1.0) * (rand() < 0.75 ? 1 : -1), nz = range(-1, 1);
+        const l = Math.hypot(nx, ny, nz) || 1;
+        planes.push({ nx: nx / l, ny: ny / l, nz: nz / l, d: range(0.58, 0.88) });
+      }
+
+      const cleftY = range(-0.35, 0.35);
+      const cleftSide = rand() < 0.5 ? 1 : -1;
+      const cleftTilt = range(-0.28, 0.28);
+      const cleftH = range(0.09, 0.17);
+      const hasWindow = rand() < 0.55;
+      const winY = -cleftY * 0.7 + range(-0.2, 0.2);
+      const winW = range(0.18, 0.28);
+      const winH = range(0.24, 0.42);
+
+      shapeFn = (x, y, z) => {
+        const [rx, rz] = rotY2(x, z, y * twist);
+        const tScale = 1.0 + y * taper * 0.4;
+        let d = sdRoundBox(rx * tScale, y, rz * tScale, bx, by, bz, 0.045);
+
+        for (let i = 0; i < planes.length; i++) {
+          const p = planes[i];
+          const pd = rx * p.nx + y * p.ny + rz * p.nz - p.d;
+          d = smax(d, pd, 0.04);
+        }
+
+        const [cx, cy] = rotZ2(rx - cleftSide * (bx * 0.42), y - cleftY, cleftTilt);
+        const cleft = sdRoundBox(cx, cy, rz, bx * 0.72, cleftH, bz * 1.4, 0.025);
+        d = smax(d, -cleft, 0.035);
+
+        if (hasWindow) {
+          const win = sdRoundBox(rx - (-cleftSide * 0.08), y - winY, rz, winW, winH, bz * 1.6, 0.04);
+          d = smax(d, -win, 0.045);
+        }
+        return d * 0.92;
+      };
+    } else if (arch === 1) {
+      // VD: 穿たれた有機体
+      const rx = range(0.76, 0.96);
+      const ry = range(1.12, 1.32);
+      const rz = range(0.54, 0.72);
+      const bend = range(-0.26, 0.26);
+      const twist = range(-0.42, 0.42);
+      const flatTop = rand() < 0.45;
+
+      const h1x = range(-0.16, 0.16);
+      const h1y = range(-0.18, 0.24);
+      const h1r = range(0.24, 0.36);
+      const h1Ang = range(-0.35, 0.35);
+
+      const hasSecondHole = rand() < 0.6;
+      const h2x = -h1x + (h1x >= 0 ? -0.22 : 0.22);
+      const h2y = h1y > 0 ? range(-0.62, -0.32) : range(0.32, 0.62);
+      const h2r = range(0.16, 0.24);
+
+      const scoopSide = rand() < 0.5 ? 1 : -1;
+      const scoopY = range(-0.35, 0.35);
+      const scoopR = range(0.45, 0.62);
+
+      shapeFn = (x, y, z) => {
+        const bx = x - Math.sin(y * 1.4) * bend * 0.45;
+        const [tx, tz] = rotY2(bx, z, y * twist);
+        let d = sdEllipsoid(tx, y, tz, rx, ry, rz);
+
+        d = smax(d, -(y + ry * 0.86), 0.08);
+        if (flatTop) d = smax(d, y - ry * 0.84, 0.09);
+
+        const [hx, hz] = rotY2(tx - h1x, tz, h1Ang);
+        const hole1 = sdCylZ(hx, (y - h1y) * 0.82, hz, h1r, 2.0);
+        d = smax(d, -hole1, 0.13);
+
+        if (hasSecondHole) {
+          const hole2 = sdCylZ(tx - h2x, y - h2y, tz, h2r, 2.0);
+          d = smax(d, -hole2, 0.10);
+        }
+
+        const scoop = Math.hypot(tx - scoopSide * (rx * 0.92), y - scoopY, tz - 0.25) - scoopR;
+        d = smax(d, -scoop, 0.16);
+
+        return d * 0.88;
+      };
+    } else if (arch === 2) {
+      // TT: 積層する碑
+      const count = 3 + Math.floor(rand() * 3);
+      const segs = [];
+      const totalH = range(2.15, 2.48);
+      const stepH = totalH / count;
+      let curY = -totalH * 0.5 + stepH * 0.5;
+
+      for (let i = 0; i < count; i++) {
+        segs.push({
+          kind: Math.floor(rand() * 3),
+          y: curY,
+          ox: range(-0.14, 0.14),
+          oz: range(-0.14, 0.14),
+          sx: range(0.42, 0.72),
+          sy: stepH * range(0.58, 0.72),
+          sz: range(0.42, 0.72),
+          rot: range(-0.8, 0.8),
+          tilt: range(-0.22, 0.22)
+        });
+        curY += stepH * 0.92;
+      }
+      const blendK = range(0.05, 0.13);
+
+      shapeFn = (x, y, z) => {
+        let d = sdRoundBox(x, y, z, 0.22, totalH * 0.44, 0.22, 0.05);
+        for (let i = 0; i < segs.length; i++) {
+          const s = segs[i];
+          const [rx, rz] = rotY2(x - s.ox, z - s.oz, s.rot);
+          const [tx, ty] = rotZ2(rx, y - s.y, s.tilt);
+          let sd;
+          if (s.kind === 0) {
+            sd = sdRoundBox(tx, ty, rz, s.sx, s.sy, s.sz, 0.05);
+          } else if (s.kind === 1) {
+            sd = sdOctahedron(tx / (s.sx * 1.45), ty / (s.sy * 1.45), rz / (s.sz * 1.45), 1.0) * Math.min(s.sx, s.sy, s.sz) * 1.35;
+          } else {
+            sd = sdEllipsoid(tx, ty, rz, s.sx * 1.1, s.sy * 1.15, s.sz * 1.1);
+          }
+          d = smin(d, sd, blendK);
+        }
+        return d * 0.9;
+      };
+    } else if (arch === 3) {
+      // ZG: 断層の碑
+      const tierCount = 3 + Math.floor(rand() * 2);
+      const tiers = [];
+      for (let i = 0; i < tierCount; i++) {
+        const t = i / (tierCount - 1);
+        const w = range(0.45, 0.88) * (1.12 - t * 0.34);
+        const d = range(0.42, 0.78) * (1.08 - t * 0.25);
+        const h = range(0.32, 0.48);
+        tiers.push({
+          ox: range(-0.24, 0.24) * (i === 0 ? 0.3 : 1.0),
+          oy: -0.78 + t * 1.52,
+          oz: range(-0.22, 0.22) * (i === 0 ? 0.3 : 1.0),
+          w, h, d,
+          rot: (rand() < 0.35 ? range(-0.4, 0.4) : 0)
+        });
+      }
+      let sx = range(-0.85, 0.85), sy = range(0.4, 0.9), sz = range(-0.85, 0.85);
+      const sl = Math.hypot(sx, sy, sz) || 1;
+      sx /= sl; sy /= sl; sz /= sl;
+      const shearD = range(0.68, 0.96);
+
+      shapeFn = (x, y, z) => {
+        let d = sdRoundBox(x, y, z, 0.34, 0.92, 0.34, 0.04);
+        for (let i = 0; i < tiers.length; i++) {
+          const tr = tiers[i];
+          const [rx, rz] = rotY2(x - tr.ox, z - tr.oz, tr.rot);
+          const bd = sdRoundBox(rx, y - tr.oy, rz, tr.w, tr.h, tr.d, 0.035);
+          d = smin(d, bd, 0.04);
+        }
+        const shear = x * sx + y * sy + z * sz - shearD;
+        d = smax(d, shear, 0.03);
+        return d * 0.92;
+      };
+    } else if (arch === 4) {
+      // TW: ねじれた柱体
+      const sides = [3, 4, 5, 6][Math.floor(rand() * 4)];
+      const baseR = range(0.62, 0.82);
+      const topScale = range(0.55, 1.15);
+      const halfH = range(1.12, 1.32);
+      const twistRate = range(0.55, 1.15) * (rand() < 0.5 ? 1 : -1);
+      const angles = [];
+      for (let k = 0; k < sides; k++) {
+        const a = (k / sides) * Math.PI * 2;
+        angles.push([Math.cos(a), Math.sin(a)]);
+      }
+
+      const scoopOn = rand() < 0.72;
+      const scoopX = range(0.48, 0.72) * (rand() < 0.5 ? 1 : -1);
+      const scoopY = range(-0.35, 0.35);
+      const scoopZ = range(-0.35, 0.35);
+      const scoopR = range(0.42, 0.62);
+
+      const topTiltX = range(-0.45, 0.45);
+      const topTiltZ = range(-0.45, 0.45);
+
+      shapeFn = (x, y, z) => {
+        const [rx, rz] = rotY2(x, z, y * twistRate);
+        const rHere = baseR * (1.0 + (y / halfH) * (topScale - 1.0) * 0.5);
+
+        let d = -1e5;
+        for (let k = 0; k < sides; k++) {
+          const pd = rx * angles[k][0] + rz * angles[k][1] - rHere;
+          d = smax(d, pd, 0.055);
+        }
+
+        const topPlane = (y - halfH * 0.92) + x * topTiltX + z * topTiltZ;
+        const botPlane = -(y + halfH);
+        d = smax(d, topPlane * 0.85, 0.04);
+        d = smax(d, botPlane, 0.04);
+
+        if (scoopOn) {
+          const sc = Math.hypot(x - scoopX, y - scoopY, z - scoopZ) - scoopR;
+          d = smax(d, -sc, 0.08);
+        }
+        return d * 0.84;
+      };
+    } else {
+      // AR: 支え合う塊
+      const spread = range(0.46, 0.62);
+      const leanIn = range(0.16, 0.30);
+      const pierW = range(0.28, 0.38);
+      const pierD = range(0.42, 0.58);
+      const pierH = range(1.02, 1.20);
+      const lintelY = range(0.58, 0.78);
+      const lintelW = range(0.84, 1.04);
+      const lintelH = range(0.28, 0.42);
+      const lintelTilt = range(-0.18, 0.18);
+      const asym = range(-0.14, 0.14);
+
+      shapeFn = (x, y, z) => {
+        const [lx, ly] = rotZ2(x + spread, y + 0.08, -leanIn);
+        const leftPier = sdRoundBox(lx, ly, z - asym, pierW, pierH, pierD, 0.045);
+        const [rx, ry] = rotZ2(x - spread, y + 0.08, leanIn);
+        const rightPier = sdRoundBox(rx, ry, z + asym, pierW, pierH, pierD, 0.045);
+        const [tx, ty] = rotZ2(x, y - lintelY, lintelTilt);
+        const lintel = sdRoundBox(tx, ty, z, lintelW, lintelH, pierD * 1.08, 0.055);
+
+        let d = smin(leftPier, rightPier, 0.14);
+        d = smin(d, lintel, 0.12);
+        d = smax(d, -(y + 1.12), 0.04);
+        return d * 0.9;
+      };
+    }
+
+    return function sdf(x, y, z) {
+      const [px, py] = rotZ2(x, y, leanZ);
+      const [pz, py2] = rotZ2(z, py, leanX);
+      let d = shapeFn(px, py2, pz);
+      if (strataOn) d += Math.sin(py2 * strataFreq) * strataAmp;
+      const bound = sdBox(x, y, z, 1.40, 1.40, 1.40);
+      return Math.max(d, bound);
+    };
+  }
+
+  const evalSDF = createSculptureSDF();
+
+  function sdfGrad(x, y, z) {
+    const e = 0.004;
+    const gx = evalSDF(x + e, y, z) - evalSDF(x - e, y, z);
+    const gy = evalSDF(x, y + e, z) - evalSDF(x, y - e, z);
+    const gz = evalSDF(x, y, z + e) - evalSDF(x, y, z - e);
+    const l = Math.hypot(gx, gy, gz) || 1;
+    return [gx / l, gy / l, gz / l];
+  }
+
+  // =========================================================================
+  // 6. Naive Surface Nets による等値面メッシュ抽出＋AO焼き込み
+  // =========================================================================
+  const N = 34;
+  const G = N + 1;
+  const HALF = 1.62;
+  const STEP = (HALF * 2) / N;
+
+  const field = new Float32Array(G * G * G);
+  for (let z = 0; z < G; z++) {
+    const pz = -HALF + z * STEP;
+    for (let y = 0; y < G; y++) {
+      const py = -HALF + y * STEP;
+      const rowOff = (z * G + y) * G;
+      for (let x = 0; x < G; x++) {
+        field[rowOff + x] = evalSDF(-HALF + x * STEP, py, pz);
+      }
+    }
+  }
+
+  const cellVert = new Int32Array(N * N * N).fill(-1);
+  const verts = [];
+  const vNorms = [];
+  const vAOs = [];
+
+  const CUBE_EDGES = [
+    [0, 1], [2, 3], [4, 5], [6, 7],
+    [0, 2], [1, 3], [4, 6], [5, 7],
+    [0, 4], [1, 5], [2, 6], [3, 7]
+  ];
+  const CORNER_OFF = [
+    [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
+    [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]
+  ];
+
+  for (let z = 0; z < N; z++) {
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        let mask = 0;
+        const vals = new Float32Array(8);
+        for (let c = 0; c < 8; c++) {
+          const o = CORNER_OFF[c];
+          const v = field[((z + o[2]) * G + (y + o[1])) * G + (x + o[0])];
+          vals[c] = v;
+          if (v < 0) mask |= (1 << c);
+        }
+        if (mask === 0 || mask === 255) continue;
+
+        let sx = 0, sy = 0, sz = 0, cnt = 0;
+        for (let e = 0; e < 12; e++) {
+          const a = CUBE_EDGES[e][0], b = CUBE_EDGES[e][1];
+          const va = vals[a], vb = vals[b];
+          if ((va < 0) !== (vb < 0)) {
+            const t = va / (va - vb);
+            const oa = CORNER_OFF[a], ob = CORNER_OFF[b];
+            sx += oa[0] + (ob[0] - oa[0]) * t;
+            sy += oa[1] + (ob[1] - oa[1]) * t;
+            sz += oa[2] + (ob[2] - oa[2]) * t;
+            cnt++;
+          }
+        }
+        if (cnt === 0) continue;
+
+        const minX = -HALF + x * STEP;
+        const minY = -HALF + y * STEP;
+        const minZ = -HALF + z * STEP;
+        let px = minX + (sx / cnt) * STEP;
+        let py = minY + (sy / cnt) * STEP;
+        let pz = minZ + (sz / cnt) * STEP;
+
+        const pad = STEP * 0.12;
+        for (let it = 0; it < 2; it++) {
+          const d = evalSDF(px, py, pz);
+          const g = sdfGrad(px, py, pz);
+          const stepD = Math.max(-STEP * 0.4, Math.min(STEP * 0.4, d));
+          px = Math.max(minX - pad, Math.min(minX + STEP + pad, px - g[0] * stepD));
+          py = Math.max(minY - pad, Math.min(minY + STEP + pad, py - g[1] * stepD));
+          pz = Math.max(minZ - pad, Math.min(minZ + STEP + pad, pz - g[2] * stepD));
+        }
+
+        const gn = sdfGrad(px, py, pz);
+        const ao1 = evalSDF(px + gn[0] * 0.08, py + gn[1] * 0.08, pz + gn[2] * 0.08) / 0.08;
+        const ao2 = evalSDF(px + gn[0] * 0.22, py + gn[1] * 0.22, pz + gn[2] * 0.22) / 0.22;
+        const ao3 = evalSDF(px + gn[0] * 0.45, py + gn[1] * 0.45, pz + gn[2] * 0.45) / 0.45;
+        const ao = Math.max(0.0, Math.min(1.0, (ao1 * 0.45 + ao2 * 0.35 + ao3 * 0.20)));
+
+        const idx = verts.length;
+        verts.push([px, py, pz]);
+        vNorms.push(gn);
+        vAOs.push(ao);
+        cellVert[(z * N + y) * N + x] = idx;
+      }
+    }
+  }
+
+  // 7. 崩壊順序の決定
+  const decayMode = Math.floor(rand() * 3);
+  let dx = range(-1, 1), dy = range(0.3, 1.0), dz = range(-1, 1);
+  const dLen = Math.hypot(dx, dy, dz) || 1;
+  dx /= dLen; dy /= dLen; dz /= dLen;
+  const epiX = range(-0.7, 0.7), epiY = range(-0.7, 0.8), epiZ = range(-0.7, 0.7);
+
+  const triangles = [];
+
+  function pushTriangle(i0, i1, i2) {
+    const a = verts[i0], b = verts[i1], c = verts[i2];
+    const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+    const e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+    let fnx = e1y * e2z - e1z * e2y;
+    let fny = e1z * e2x - e1x * e2z;
+    let fnz = e1x * e2y - e1y * e2x;
+    const fLen = Math.hypot(fnx, fny, fnz);
+    if (fLen < 1e-7) return;
+    fnx /= fLen; fny /= fLen; fnz /= fLen;
+
+    const na = vNorms[i0], nb = vNorms[i1], nc = vNorms[i2];
+    const blendN = (vn) => {
+      const dp = vn[0] * fnx + vn[1] * fny + vn[2] * fnz;
+      const wFace = dp < 0.78 ? 0.88 : 0.28;
+      let nx = vn[0] * (1 - wFace) + fnx * wFace;
+      let ny = vn[1] * (1 - wFace) + fny * wFace;
+      let nz = vn[2] * (1 - wFace) + fnz * wFace;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      return [nx / l, ny / l, nz / l];
+    };
+    const hna = blendN(na), hnb = blendN(nb), hnc = blendN(nc);
+
+    const cx = (a[0] + b[0] + c[0]) / 3;
+    const cy = (a[1] + b[1] + c[1]) / 3;
+    const cz = (a[2] + b[2] + c[2]) / 3;
+
+    let baseOrder;
+    if (decayMode === 0) {
+      baseOrder = 1.0 - ((cx * dx + cy * dy + cz * dz) * 0.36 + 0.5);
+    } else if (decayMode === 1) {
+      baseOrder = Math.hypot(cx - epiX, cy - epiY, cz - epiZ) / 2.4;
+    } else {
+      baseOrder = 1.0 - Math.min(1.0, Math.hypot(cx, cy * 0.85, cz) / 1.45);
+    }
+    const order = Math.max(0.01, Math.min(0.99, baseOrder * 0.76 + rand() * 0.24));
+    const alreadyGone = order < wear;
+
+    triangles.push({
+      lv: [
+        a[0] - cx, a[1] - cy, a[2] - cz,
+        b[0] - cx, b[1] - cy, b[2] - cz,
+        c[0] - cx, c[1] - cy, c[2] - cz
+      ],
+      vn: [
+        hna[0], hna[1], hna[2],
+        hnb[0], hnb[1], hnb[2],
+        hnc[0], hnc[1], hnc[2]
+      ],
+      ao: [vAOs[i0], vAOs[i1], vAOs[i2]],
+      ox: cx, oy: cy, oz: cz,
+      px: cx, py: cy, pz: cz,
+      nx: fnx, ny: fny, nz: fnz,
+      order,
+      state: alreadyGone ? 2 : 0,
+      vx: 0, vy: 0, vz: 0,
+      rx: 0, ry: 0, rz: 0,
+      vrx: 0, vry: 0, vrz: 0,
+      life: alreadyGone ? 0 : 1
+    });
+  }
+
+  function emitQuad(c0, c1, c2, c3, flip) {
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return;
+    if (flip) { const tmp = c1; c1 = c3; c3 = tmp; }
+    const p0 = verts[c0], p1 = verts[c1], p2 = verts[c2], p3 = verts[c3];
+    const d02 = (p0[0] - p2[0]) ** 2 + (p0[1] - p2[1]) ** 2 + (p0[2] - p2[2]) ** 2;
+    const d13 = (p1[0] - p3[0]) ** 2 + (p1[1] - p3[1]) ** 2 + (p1[2] - p3[2]) ** 2;
+    if (d02 <= d13) {
+      pushTriangle(c0, c1, c2);
+      pushTriangle(c0, c2, c3);
+    } else {
+      pushTriangle(c0, c1, c3);
+      pushTriangle(c1, c2, c3);
+    }
+  }
+
+  const cAt = (x, y, z) => cellVert[(z * N + y) * N + x];
+
+  for (let z = 1; z < N; z++) {
+    for (let y = 1; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        const v0 = field[(z * G + y) * G + x];
+        const v1 = field[(z * G + y) * G + (x + 1)];
+        if ((v0 < 0) !== (v1 < 0)) {
+          emitQuad(cAt(x, y - 1, z - 1), cAt(x, y, z - 1), cAt(x, y, z), cAt(x, y - 1, z), v0 >= 0);
+        }
+      }
+    }
+  }
+  for (let z = 1; z < N; z++) {
+    for (let y = 0; y < N; y++) {
+      for (let x = 1; x < N; x++) {
+        const v0 = field[(z * G + y) * G + x];
+        const v1 = field[(z * G + (y + 1)) * G + x];
+        if ((v0 < 0) !== (v1 < 0)) {
+          emitQuad(cAt(x - 1, y, z - 1), cAt(x - 1, y, z), cAt(x, y, z), cAt(x, y, z - 1), v0 >= 0);
+        }
+      }
+    }
+  }
+  for (let z = 0; z < N; z++) {
+    for (let y = 1; y < N; y++) {
+      for (let x = 1; x < N; x++) {
+        const v0 = field[(z * G + y) * G + x];
+        const v1 = field[((z + 1) * G + y) * G + x];
+        if ((v0 < 0) !== (v1 < 0)) {
+          emitQuad(cAt(x - 1, y - 1, z), cAt(x, y - 1, z), cAt(x, y, z), cAt(x - 1, y, z), v0 >= 0);
+        }
+      }
+    }
+  }
+
+  const triCount = triangles.length;
+  const FLOATS_PER_VERT = 8;
+  const vertexData = new Float32Array(triCount * 3 * FLOATS_PER_VERT);
+
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, vertexData, gl.DYNAMIC_DRAW);
+
+  const stride = FLOATS_PER_VERT * 4;
+  gl.enableVertexAttribArray(locPos);
+  gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(locNorm);
+  gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, stride, 3 * 4);
+  gl.enableVertexAttribArray(locFade);
+  gl.vertexAttribPointer(locFade, 1, gl.FLOAT, false, stride, 6 * 4);
+  gl.enableVertexAttribArray(locAo);
+  gl.vertexAttribPointer(locAo, 1, gl.FLOAT, false, stride, 7 * 4);
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+
+  // 8. 行列ユーティリティ
+  function makePerspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, (2 * far * near) * nf, 0
+    ]);
+  }
+
+  function makeModelView(rotX, rotY, dist) {
+    const cx = Math.cos(rotX), sx = Math.sin(rotX);
+    const cy = Math.cos(rotY), sy = Math.sin(rotY);
+    return new Float32Array([
+      cy,       sx * sy,   cx * sy,  0,
+      0,        cx,       -sx,       0,
+      -sy,      sx * cy,   cx * cy,  0,
+      0,        0,        -dist,     1
+    ]);
+  }
+
+  function multiplyMat4(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function rotateVec3(x, y, z, rx, ry, rz) {
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    let y1 = y * cx - z * sx;
+    let z1 = y * sx + z * cx;
+    let x2 = x * cy + z1 * sy;
+    let z2 = -x * sy + z1 * cy;
+    let x3 = x2 * cz - y1 * sz;
+    let y3 = x2 * sz + y1 * cz;
+    return [x3, y3, z2];
+  }
+
+  // 3D空間座標から画面左右位置（パン値 -1〜+1）を算出
+  function worldToPan(x, y, z) {
+    const vx = mvMat[0] * x + mvMat[4] * y + mvMat[8] * z + mvMat[12];
+    return Math.max(-0.85, Math.min(0.85, vx * 0.55));
+  }
+
+  // 9. レスポンシブ・カメラ設定
+  let projMat = new Float32Array(16);
+  let mvMat = new Float32Array(16);
+  let viewAspect = 1;
+  let camDist = 4.9;
+  let userZoomOffset = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    viewAspect = w / h;
+    const baseDist = viewAspect < 1.0 ? Math.min(7.2, 4.9 / Math.max(viewAspect, 0.54)) : 4.7;
+    camDist = Math.max(2.9, Math.min(9.5, baseDist + userZoomOffset));
+    projMat = makePerspective(36 * Math.PI / 180, viewAspect, 0.1, 45.0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // 10. 崩壊シミュレーションと操作
+  let rotY = range(-0.85, 0.85) + (rand() < 0.5 ? 0 : Math.PI);
+  let rotX = range(0.08, 0.28);
+  let velRotY = 0.0015;
+  let velRotX = 0;
+
+  let decayProgress = wear;
+  let gazeLoad = 0;
+  let elapsedVisible = 0;
+  let lastTime = performance.now();
+  let isDead = false;
+
+  function detachTriangle(tri, impulseScale) {
+    if (tri.state !== 0) return;
+    tri.state = 1;
+    const outSpeed = (0.10 + rand() * 0.26) * impulseScale;
+    tri.vx = tri.nx * outSpeed + (rand() - 0.5) * 0.09 * impulseScale;
+    tri.vy = tri.ny * outSpeed + (0.04 + rand() * 0.10) * impulseScale;
+    tri.vz = tri.nz * outSpeed + (rand() - 0.5) * 0.09 * impulseScale;
+    tri.vrx = (rand() - 0.5) * 2.1 * impulseScale;
+    tri.vry = (rand() - 0.5) * 2.1 * impulseScale;
+    tri.vrz = (rand() - 0.5) * 2.1 * impulseScale;
+  }
+
+  function shatterAtScreen(clientX, clientY) {
+    if (isDead) return;
+    const ndcX = (clientX / window.innerWidth) * 2 - 1;
+    const ndcY = 1 - (clientY / window.innerHeight) * 2;
+    const mvp = multiplyMat4(projMat, mvMat);
+
+    let bestIdx = -1;
+    let bestZ = Infinity;
+    const hitRadius = 0.12;
+
+    for (let i = 0; i < triCount; i++) {
+      const tri = triangles[i];
+      if (tri.state !== 0) continue;
+      const x = tri.px, y = tri.py, z = tri.pz;
+      const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
+      const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
+      const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
+      const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
+      if (cw <= 0.001) continue;
+      const sx = cx / cw;
+      const sy = cy / cw;
+      const sz = cz / cw;
+      if (sz < -1 || sz > 1) continue;
+      const adx = (sx - ndcX) * Math.min(viewAspect, 1.8);
+      const ady = sy - ndcY;
+      if (adx * adx + ady * ady < hitRadius * hitRadius && sz < bestZ) {
+        bestZ = sz;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === -1) return;
+
+    const hit = triangles[bestIdx];
+    const hx = hit.px, hy = hit.py, hz = hit.pz;
+    const blastRadius = 0.28 + rand() * 0.14;
+    const rSq = blastRadius * blastRadius;
+    let shatteredCount = 0;
+
+    for (let i = 0; i < triCount; i++) {
+      const tri = triangles[i];
+      if (tri.state !== 0) continue;
+      const dx = tri.px - hx;
+      const dy = tri.py - hy;
+      const dz = tri.pz - hz;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < rSq) {
+        const proximity = 1.0 - Math.sqrt(d2) / blastRadius;
+        if (rand() < 0.35 + proximity * 0.65) {
+          detachTriangle(tri, 0.9 + proximity * 1.35);
+          shatteredCount++;
+        }
+      }
+    }
+
+    if (shatteredCount > 0) {
+      SoundEngine.playShatter(ndcX * 0.75, shatteredCount);
+    }
+    gazeLoad = Math.min(10, gazeLoad + 2.0);
+  }
+
+  let pointerDown = false;
+  let prevX = 0, prevY = 0;
+  let movedDist = 0;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    SoundEngine.unlockFromGesture();
+    pointerDown = true;
+    prevX = e.clientX;
+    prevY = e.clientY;
+    movedDist = 0;
+    canvas.setPointerCapture(e.pointerId);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointerDown) {
+      gazeLoad = Math.min(10, gazeLoad + 0.03);
+      return;
+    }
+    const dx = e.clientX - prevX;
+    const dy = e.clientY - prevY;
+    movedDist += Math.hypot(dx, dy);
+    prevX = e.clientX;
+    prevY = e.clientY;
+
+    rotY += dx * 0.0068;
+    rotX = Math.max(-1.35, Math.min(1.35, rotX + dy * 0.0068));
+    velRotY = dx * 0.002;
+    velRotX = dy * 0.0014;
+    gazeLoad = Math.min(10, gazeLoad + 0.14);
+  });
+
+  canvas.addEventListener('pointerup', (e) => {
+    if (!pointerDown) return;
+    pointerDown = false;
+    if (movedDist < 7) {
+      shatterAtScreen(e.clientX, e.clientY);
+    }
+  });
+
+  canvas.addEventListener('pointercancel', () => { pointerDown = false; });
+
+  canvas.addEventListener('wheel', (e) => {
+    SoundEngine.unlockFromGesture();
+    userZoomOffset = Math.max(-1.8, Math.min(3.0, userZoomOffset + e.deltaY * 0.0022));
+    resize();
+    gazeLoad = Math.min(10, gazeLoad + 0.3);
+  }, { passive: true });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      SoundEngine.setPaused(true);
+    } else {
+      lastTime = performance.now();
+      SoundEngine.setPaused(false);
+    }
+  });
+
+  // 11. メインループ
+  function updateAndRender(nowTime) {
+    requestAnimationFrame(updateAndRender);
+    if (document.hidden) return;
+
+    const dt = Math.min(0.05, Math.max(0.001, (nowTime - lastTime) * 0.001));
+    lastTime = nowTime;
+    elapsedVisible += dt;
+
+    if (!pointerDown) {
+      rotY += velRotY;
+      rotX = Math.max(-1.35, Math.min(1.35, rotX + velRotX));
+      velRotY += (0.0015 - velRotY) * 0.03;
+      velRotX *= 0.92;
+    }
+
+    mvMat = makeModelView(rotX, rotY, camDist);
+
+    if (!isDead && elapsedVisible > 2.4) {
+      const rate = 0.0040 + gazeLoad * 0.0012;
+      decayProgress += dt * rate;
+      gazeLoad = Math.max(0, gazeLoad - dt * 1.1);
+    }
+
+    let activeCount = 0;
+    let newlyDetachedCount = 0;
+    let detachedPanSum = 0;
+    const quantizeStrength = Math.max(0, Math.min(0.06, (decayProgress - 0.02) * 0.075));
+    const gridStep = quantizeStrength > 0.002 ? quantizeStrength : 0;
+
+    let ptr = 0;
+    for (let i = 0; i < triCount; i++) {
+      const tri = triangles[i];
+
+      if (tri.state === 2) {
+        for (let k = 0; k < 24; k++) vertexData[ptr++] = 0;
+        continue;
+      }
+
+      activeCount++;
+
+      if (tri.state === 0 && elapsedVisible > 2.4 && decayProgress >= tri.order) {
+        detachTriangle(tri, 0.8);
+        newlyDetachedCount++;
+        detachedPanSum += worldToPan(tri.px, tri.py, tri.pz);
+      }
+
+      if (tri.state === 0) {
+        const stress = Math.max(0, 1.0 - (tri.order - decayProgress) * 5.0);
+        const crackPush = stress * stress * 0.052;
+        let px = tri.ox + tri.nx * crackPush;
+        let py = tri.oy + tri.ny * crackPush;
+        let pz = tri.oz + tri.nz * crackPush;
+
+        if (gridStep > 0 && stress > 0.02) {
+          const q = gridStep * (0.25 + stress * 0.85);
+          px = Math.round(px / q) * q;
+          py = Math.round(py / q) * q;
+          pz = Math.round(pz / q) * q;
+        }
+        tri.px = px;
+        tri.py = py;
+        tri.pz = pz;
+
+        const lv = tri.lv;
+        const vn = tri.vn;
+        const ao = tri.ao;
+        const microScale = 1.0 - stress * 0.08;
+        const fade = stress * 0.08;
+
+        for (let v = 0; v < 3; v++) {
+          const vi = v * 3;
+          vertexData[ptr++] = px + lv[vi] * microScale;
+          vertexData[ptr++] = py + lv[vi + 1] * microScale;
+          vertexData[ptr++] = pz + lv[vi + 2] * microScale;
+          vertexData[ptr++] = vn[vi];
+          vertexData[ptr++] = vn[vi + 1];
+          vertexData[ptr++] = vn[vi + 2];
+          vertexData[ptr++] = fade;
+          vertexData[ptr++] = ao[v];
+        }
+      } else {
+        tri.vy -= 0.70 * dt;
+        tri.vx *= (1.0 - 0.35 * dt);
+        tri.vz *= (1.0 - 0.35 * dt);
+
+        tri.px += tri.vx * dt;
+        tri.py += tri.vy * dt;
+        tri.pz += tri.vz * dt;
+
+        tri.rx += tri.vrx * dt;
+        tri.ry += tri.vry * dt;
+        tri.rz += tri.vrz * dt;
+
+        tri.life -= dt * 0.35;
+        if (tri.life <= 0) {
+          tri.state = 2;
+          for (let k = 0; k < 24; k++) vertexData[ptr++] = 0;
+          continue;
+        }
+
+        const scale = Math.max(0.01, Math.pow(tri.life, 0.78));
+        const fade = Math.pow(1.0 - tri.life, 1.3);
+        const rn = rotateVec3(tri.nx, tri.ny, tri.nz, tri.rx, tri.ry, tri.rz);
+        const lv = tri.lv;
+        const ao = tri.ao;
+
+        for (let v = 0; v < 3; v++) {
+          const vi = v * 3;
+          const rv = rotateVec3(lv[vi] * scale, lv[vi + 1] * scale, lv[vi + 2] * scale, tri.rx, tri.ry, tri.rz);
+          vertexData[ptr++] = tri.px + rv[0];
+          vertexData[ptr++] = tri.py + rv[1];
+          vertexData[ptr++] = tri.pz + rv[2];
+          vertexData[ptr++] = rn[0];
+          vertexData[ptr++] = rn[1];
+          vertexData[ptr++] = rn[2];
+          vertexData[ptr++] = fade;
+          vertexData[ptr++] = ao[v];
+        }
+      }
+    }
+
+    // このフレームで自然剥離した破片があれば音響をトリガー
+    if (newlyDetachedCount > 0) {
+      const avgPan = detachedPanSum / newlyDetachedCount;
+      const intensity = Math.min(1.0, 0.25 + newlyDetachedCount * 0.14);
+      SoundEngine.playCrumble(avgPan, intensity);
+    }
+
+    if (activeCount === 0) {
+      isDead = true;
+    }
+
+    gl.clearColor(BG_R, BG_G, BG_B, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    if (!isDead) {
+      gl.uniformMatrix4fv(uMv, false, mvMat);
+      gl.uniformMatrix4fv(uProj, false, projMat);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertexData);
+      gl.drawArrays(gl.TRIANGLES, 0, triCount * 3);
+    }
+  }
+
+  requestAnimationFrame(updateAndRender);
+})();
+</script>
+</body>
+</html>
