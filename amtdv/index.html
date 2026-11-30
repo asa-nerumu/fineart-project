@@ -70,10 +70,12 @@
   }
 
   const BG_R = 234 / 255, BG_G = 233 / 255, BG_B = 228 / 255;
-  const KEY_VISITS = '__m3d_mono_visits__';
-  const KEY_LAST_ARCH = '__m3d_mono_last_arch__';
+  const FLOOR_Y = -1.24;
+  const MAX_VISITS = 12;
+  const KEY_VISITS = '__m3d_v2_1_visits__';
+  const KEY_LAST_ARCH = '__m3d_v2_1_last_arch__';
 
-  // 1. 同一ブラウザでの閲覧回数と前回アーキタイプの読み取り
+  // 1. 反復閲覧回数と前回アーキタイプの読み取り
   let visits = 0;
   let lastArch = -1;
   try {
@@ -89,6 +91,9 @@
     lastArch = -1;
   }
 
+  const isTerminalVisit = visits >= MAX_VISITS - 1;
+  const wear = isTerminalVisit ? 1.0 : Math.pow(visits / (MAX_VISITS - 1), 1.18) * 0.86;
+
   // 2. この瞬間固有のシード値生成（Mulberry32）
   const now = Date.now();
   const perf = Math.floor((performance.now() || 0) * 10000);
@@ -102,10 +107,9 @@
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
-
   function range(a, b) { return a + (b - a) * rand(); }
 
-  // 毎回前回と異なる彫刻系統を選択（全6種）
+  // 前回と異なる彫刻系統を選択（全6種）
   const ARCH_CODES = ['CL', 'VD', 'TT', 'ZG', 'TW', 'AR'];
   let arch = Math.floor(rand() * ARCH_CODES.length);
   if (arch === lastArch) {
@@ -116,12 +120,15 @@
   // 石材マテリアル（0: 石膏・ライムストーン, 1: コンクリート・安山岩, 2: 玄武岩・黒鉛）
   const matType = Math.floor(rand() * 3);
   const MAT_CODES = ['L', 'C', 'B'];
-  stampEl.textContent = `${now} / ${ARCH_CODES[arch]}${MAT_CODES[matType]}-${seedHex}`;
+  const visitLabel = String(Math.min(visits + 1, MAX_VISITS)).padStart(2, '0');
+  stampEl.textContent = `${now} / V2 ${ARCH_CODES[arch]}${MAT_CODES[matType]}-${seedHex} [${visitLabel}/${MAX_VISITS}]`;
 
-  const wear = Math.min(visits * 0.028, 0.58);
+  if (isTerminalVisit) {
+    audioBtn.style.display = 'none';
+  }
 
   // =========================================================================
-  // 3. プロシージャル音響エンジン（Web Audio API / 外部ファイル不要）
+  // 3. プロシージャル音響エンジン（軋み・剥離・着地バウンド・展示室残響）
   // =========================================================================
   const SoundEngine = (() => {
     let ctx = null;
@@ -131,16 +138,14 @@
     let noiseBuffer = null;
     let enabled = false;
     let userMuted = false;
-    let lastCrumbleAt = 0;
+    let lastCreakAt = 0;
+    let lastDetachAt = 0;
+    let lastBounceAt = 0;
 
-    // 石材ごとの音響プロファイル
     const profiles = [
-      // 0: L (ライムストーン・石膏) - 乾いて脆い、高域寄りの砂塵と軽い亀裂
-      { crackFreq: [950, 2200], gritFreq: [1800, 4600], gritQ: 2.2, bodyFreq: 190, ringQ: 4.5, decayMul: 0.85 },
-      // 1: C (コンクリート・安山岩) - 中域に芯のある重い亀裂と乾いた塊の落下
-      { crackFreq: [520, 1450], gritFreq: [1100, 3200], gritQ: 1.8, bodyFreq: 135, ringQ: 3.2, decayMul: 1.05 },
-      // 2: B (玄武岩・黒鉛) - 硬質で冷たく、わずかにガラス質な倍音を持つ鋭い破砕
-      { crackFreq: [1300, 3400], gritFreq: [2200, 5800], gritQ: 3.4, bodyFreq: 240, ringQ: 9.0, decayMul: 1.15 }
+      { creakFreq: [2400, 4400], crackFreq: [950, 2100], gritFreq: [1900, 4800], gritQ: 2.2, tapFreq: [680, 1450], tapQ: 6.5, decayMul: 0.85 },
+      { creakFreq: [1500, 3100], crackFreq: [520, 1380], gritFreq: [1100, 3200], gritQ: 1.8, tapFreq: [440, 1080], tapQ: 5.5, decayMul: 1.05 },
+      { creakFreq: [2900, 5600], crackFreq: [1350, 3300], gritFreq: [2200, 5800], gritQ: 3.2, tapFreq: [920, 2350], tapQ: 11.0, decayMul: 1.15 }
     ];
     const prof = profiles[matType];
 
@@ -150,25 +155,23 @@
 
     function createNoiseBuffer(audioCtx) {
       const sr = audioCtx.sampleRate;
-      const len = Math.floor(sr * 1.5);
+      const len = Math.floor(sr * 1.6);
       const buf = audioCtx.createBuffer(1, len, sr);
       const data = buf.getChannelData(0);
-      // わずかにピンク寄りの石材ノイズ
       let b0 = 0, b1 = 0, b2 = 0;
       for (let i = 0; i < len; i++) {
-        const white = Math.random() * 2 - 1;
-        b0 = 0.997 * b0 + white * 0.029;
-        b1 = 0.985 * b1 + white * 0.032;
-        b2 = 0.950 * b2 + white * 0.048;
-        data[i] = (b0 + b1 + b2 + white * 0.45) * 0.65;
+        const w = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + w * 0.029;
+        b1 = 0.985 * b1 + w * 0.032;
+        b2 = 0.950 * b2 + w * 0.048;
+        data[i] = (b0 + b1 + b2 + w * 0.45) * 0.65;
       }
       return buf;
     }
 
-    // 美術館の石造空間を模した残響インパルス応答を動的生成
     function createGalleryReverbIR(audioCtx) {
       const sr = audioCtx.sampleRate;
-      const duration = 2.1;
+      const duration = 2.25;
       const len = Math.floor(sr * duration);
       const ir = audioCtx.createBuffer(2, len, sr);
       for (let ch = 0; ch < 2; ch++) {
@@ -176,18 +179,17 @@
         let lp = 0;
         for (let i = 0; i < len; i++) {
           const t = i / len;
-          const env = Math.pow(1.0 - t, 3.4);
-          const white = (Math.random() * 2 - 1) * env;
-          // 距離減衰による高域の自然な吸収
-          lp = lp * 0.72 + white * 0.28;
-          d[i] = lp * 0.55;
+          const env = Math.pow(1.0 - t, 3.3);
+          const w = (Math.random() * 2 - 1) * env;
+          lp = lp * 0.74 + w * 0.26;
+          d[i] = lp * 0.56;
         }
       }
       return ir;
     }
 
     function init() {
-      if (ctx) return;
+      if (ctx || isTerminalVisit) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
 
@@ -198,23 +200,23 @@
       comp.knee.value = 18;
       comp.ratio.value = 6;
       comp.attack.value = 0.003;
-      comp.release.value = 0.18;
+      comp.release.value = 0.16;
 
       masterGain = ctx.createGain();
-      masterGain.gain.value = 0.65;
+      masterGain.gain.value = 0.68;
 
       dryBus = ctx.createGain();
       dryBus.gain.value = 0.78;
 
       wetBus = ctx.createGain();
-      wetBus.gain.value = 0.34;
+      wetBus.gain.value = 0.36;
 
       const convolver = ctx.createConvolver();
       convolver.buffer = createGalleryReverbIR(ctx);
 
       const wetHp = ctx.createBiquadFilter();
       wetHp.type = 'highpass';
-      wetHp.frequency.value = 180;
+      wetHp.frequency.value = 170;
 
       dryBus.connect(comp);
       wetBus.connect(convolver);
@@ -227,7 +229,7 @@
     }
 
     function unlockFromGesture() {
-      if (userMuted) return;
+      if (userMuted || isTerminalVisit) return;
       init();
       if (!ctx) return;
       if (ctx.state === 'suspended') {
@@ -242,22 +244,19 @@
     }
 
     function toggle() {
+      if (isTerminalVisit) return;
       init();
       if (!ctx) return;
       if (enabled) {
         userMuted = true;
         enabled = false;
-        if (masterGain) {
-          masterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.04);
-        }
+        masterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.04);
         updateLabel();
       } else {
         userMuted = false;
         ctx.resume().then(() => {
           enabled = true;
-          if (masterGain) {
-            masterGain.gain.setTargetAtTime(0.65, ctx.currentTime, 0.04);
-          }
+          masterGain.gain.setTargetAtTime(0.68, ctx.currentTime, 0.04);
           updateLabel();
         }).catch(() => {});
       }
@@ -272,11 +271,11 @@
       }
     }
 
-    function connectWithPan(node, panVal) {
-      const clampedPan = Math.max(-0.85, Math.min(0.85, panVal || 0));
+    function connectPan(node, panVal) {
+      const p = Math.max(-0.85, Math.min(0.85, panVal || 0));
       if (typeof ctx.createStereoPanner === 'function') {
         const panner = ctx.createStereoPanner();
-        panner.pan.value = clampedPan;
+        panner.pan.value = p;
         node.connect(panner);
         panner.connect(dryBus);
         panner.connect(wetBus);
@@ -286,109 +285,133 @@
       }
     }
 
-    // 自然剥離・微細亀裂音（石片が剥がれ砂がこぼれる音）
-    function playCrumble(pan, intensity, delaySec = 0) {
+    function playCreak(pan, intensity) {
       if (!enabled || !ctx || ctx.state !== 'running') return;
       const nowMs = performance.now();
-      if (delaySec === 0 && nowMs - lastCrumbleAt < 58) return;
-      if (delaySec === 0) lastCrumbleAt = nowMs;
+      if (nowMs - lastCreakAt < 145) return;
+      lastCreakAt = nowMs;
 
-      const t = ctx.currentTime + delaySec;
-      const amp = Math.min(0.28, (0.045 + intensity * 0.095) * (0.7 + Math.random() * 0.6));
+      const t = ctx.currentTime;
+      const amp = Math.min(0.085, (0.018 + intensity * 0.045) * (0.7 + Math.random() * 0.5));
 
-      // 1) 乾いた亀裂インパルス（ごく短い共振音）
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const f0 = prof.creakFreq[0] + Math.random() * (prof.creakFreq[1] - prof.creakFreq[0]);
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f0 * (0.55 + Math.random() * 0.25), t + 0.014);
+
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(amp, t + 0.0012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.016);
+
+      osc.connect(gain);
+      connectPan(gain, pan);
+      osc.start(t);
+      osc.stop(t + 0.025);
+    }
+
+    function playDetach(pan, intensity) {
+      if (!enabled || !ctx || ctx.state !== 'running') return;
+      const nowMs = performance.now();
+      if (nowMs - lastDetachAt < 65) return;
+      lastDetachAt = nowMs;
+
+      const t = ctx.currentTime;
+      const amp = Math.min(0.24, (0.04 + intensity * 0.09) * (0.75 + Math.random() * 0.5));
+
       const osc = ctx.createOscillator();
       const oscGain = ctx.createGain();
       const f0 = prof.crackFreq[0] + Math.random() * (prof.crackFreq[1] - prof.crackFreq[0]);
       osc.type = matType === 2 ? 'triangle' : 'sine';
       osc.frequency.setValueAtTime(f0, t);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(90, f0 * 0.28), t + 0.022 * prof.decayMul);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(85, f0 * 0.28), t + 0.022 * prof.decayMul);
 
       oscGain.gain.setValueAtTime(0.0001, t);
-      oscGain.gain.linearRampToValueAtTime(amp * 0.55, t + 0.0018);
-      oscGain.gain.exponentialRampToValueAtTime(0.0001, t + (0.024 + Math.random() * 0.028) * prof.decayMul);
+      oscGain.gain.linearRampToValueAtTime(amp * 0.5, t + 0.0016);
+      oscGain.gain.exponentialRampToValueAtTime(0.0001, t + (0.025 + Math.random() * 0.025) * prof.decayMul);
 
       osc.connect(oscGain);
-      connectWithPan(oscGain, pan);
+      connectPan(oscGain, pan);
       osc.start(t);
-      osc.stop(t + 0.08);
+      osc.stop(t + 0.07);
 
-      // 2) 剥離・砂塵ノイズ（バンドパスフィルター通過）
       const src = ctx.createBufferSource();
       src.buffer = noiseBuffer;
-      const offset = Math.random() * 1.1;
-
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
       bp.frequency.setValueAtTime(
         prof.gritFreq[0] + Math.random() * (prof.gritFreq[1] - prof.gritFreq[0]),
         t
       );
-      bp.Q.value = prof.gritQ * (0.8 + Math.random() * 0.5);
+      bp.Q.value = prof.gritQ * (0.85 + Math.random() * 0.4);
 
       const nGain = ctx.createGain();
-      const dur = (0.04 + Math.random() * 0.09) * prof.decayMul;
+      const dur = (0.042 + Math.random() * 0.085) * prof.decayMul;
       nGain.gain.setValueAtTime(0.0001, t);
-      nGain.gain.linearRampToValueAtTime(amp * 0.9, t + 0.004);
+      nGain.gain.linearRampToValueAtTime(amp * 0.85, t + 0.004);
       nGain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
 
       src.connect(bp);
       bp.connect(nGain);
-      connectWithPan(nGain, pan);
-      src.start(t, offset, dur + 0.02);
+      connectPan(nGain, pan);
+      src.start(t, Math.random() * 1.1, dur + 0.02);
     }
 
-    // クリック／タップによる直接破砕音（重い石の衝撃＋破片の連鎖崩落）
-    function playShatter(pan, shardCount) {
+    function playBounce(pan, speed, bounceIdx) {
       if (!enabled || !ctx || ctx.state !== 'running') return;
+      const nowMs = performance.now();
+      if (nowMs - lastBounceAt < 38) return;
+      lastBounceAt = nowMs;
+
       const t = ctx.currentTime;
-      const power = Math.min(1.0, 0.35 + shardCount / 28);
+      const vel = Math.min(1.0, Math.max(0.08, speed * 0.45));
+      const atten = Math.pow(0.58, bounceIdx);
+      const amp = Math.min(0.24, vel * atten * 0.22 * (0.8 + Math.random() * 0.4));
+      if (amp < 0.008) return;
 
-      // 1) 石塊に響く低域の衝撃（ボディ鳴り）
-      const bodyOsc = ctx.createOscillator();
-      const bodyGain = ctx.createGain();
-      bodyOsc.type = 'sine';
-      bodyOsc.frequency.setValueAtTime(prof.bodyFreq * (0.9 + Math.random() * 0.25), t);
-      bodyOsc.frequency.exponentialRampToValueAtTime(42, t + 0.14 * prof.decayMul);
+      const fBase = prof.tapFreq[0] + Math.random() * (prof.tapFreq[1] - prof.tapFreq[0]);
+      const ratios = matType === 2 ? [1.0, 2.38] : [1.0, 1.87];
+      for (let k = 0; k < 2; k++) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        const f = fBase * ratios[k] * (1.0 + bounceIdx * 0.06);
+        osc.frequency.setValueAtTime(f, t);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.86, t + 0.018 * prof.decayMul);
 
-      bodyGain.gain.setValueAtTime(0.0001, t);
-      bodyGain.gain.linearRampToValueAtTime(0.24 * power, t + 0.003);
-      bodyGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.18 * prof.decayMul);
+        const partAmp = amp * (k === 0 ? 0.65 : 0.32);
+        const dur = (k === 0 ? 0.026 : 0.014) * prof.decayMul;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(partAmp, t + 0.001);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
 
-      bodyOsc.connect(bodyGain);
-      connectWithPan(bodyGain, pan);
-      bodyOsc.start(t);
-      bodyOsc.stop(t + 0.24);
-
-      // 2) 鋭い破断クラック音
-      const crackSrc = ctx.createBufferSource();
-      crackSrc.buffer = noiseBuffer;
-      const crackFilter = ctx.createBiquadFilter();
-      crackFilter.type = 'bandpass';
-      crackFilter.frequency.setValueAtTime(prof.crackFreq[1] * 0.9, t);
-      crackFilter.frequency.exponentialRampToValueAtTime(prof.crackFreq[0] * 0.55, t + 0.09);
-      crackFilter.Q.value = prof.ringQ * 0.45;
-
-      const crackGain = ctx.createGain();
-      crackGain.gain.setValueAtTime(0.0001, t);
-      crackGain.gain.linearRampToValueAtTime(0.32 * power, t + 0.002);
-      crackGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.11 * prof.decayMul);
-
-      crackSrc.connect(crackFilter);
-      crackFilter.connect(crackGain);
-      connectWithPan(crackGain, pan);
-      crackSrc.start(t, Math.random() * 0.8, 0.16);
-
-      // 3) 砕けた破片が時間差でこぼれ落ちる連鎖音（カスケード）
-      const echoDrops = Math.min(7, Math.max(3, Math.floor(shardCount * 0.35)));
-      for (let k = 0; k < echoDrops; k++) {
-        const delay = 0.035 + k * (0.032 + Math.random() * 0.045);
-        const dropPan = pan + (Math.random() - 0.5) * 0.35;
-        playCrumble(dropPan, power * (0.85 - k * 0.09), delay);
+        osc.connect(g);
+        connectPan(g, pan);
+        osc.start(t);
+        osc.stop(t + dur + 0.01);
       }
+
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(fBase * 1.45, t);
+      bp.Q.value = prof.tapQ * 0.35;
+
+      const ng = ctx.createGain();
+      const ndur = 0.018 + vel * 0.025;
+      ng.gain.setValueAtTime(0.0001, t);
+      ng.gain.linearRampToValueAtTime(amp * 0.7, t + 0.0012);
+      ng.gain.exponentialRampToValueAtTime(0.0001, t + ndur);
+
+      src.connect(bp);
+      bp.connect(ng);
+      connectPan(ng, pan);
+      src.start(t, Math.random() * 1.2, ndur + 0.01);
     }
 
-    return { unlockFromGesture, toggle, setPaused, playCrumble, playShatter };
+    return { unlockFromGesture, toggle, setPaused, playCreak, playDetach, playBounce };
   })();
 
   audioBtn.addEventListener('click', (e) => {
@@ -397,45 +420,88 @@
   });
 
   // =========================================================================
-  // 4. シェーダー（SDFアンビエントオクルージョン＋3種石材＋空洞裏面）
+  // 4. シェーダー群（3Dプロシージャル石肌シェーダー ＋ 展示室床＆接地影シェーダー）
   // =========================================================================
-  const vsSource = `
+  const stoneVS = `
     attribute vec3 a_pos;
     attribute vec3 a_norm;
-    attribute float a_fade;
+    attribute vec3 a_origPos;
     attribute float a_ao;
+    attribute float a_crack;
+    attribute float a_faceType;
 
     uniform mat4 u_mv;
     uniform mat4 u_proj;
 
     varying vec3 v_norm;
     varying vec3 v_pos;
-    varying float v_fade;
+    varying vec3 v_origPos;
+    varying vec3 v_worldPos;
     varying float v_ao;
+    varying float v_crack;
+    varying float v_faceType;
 
     void main() {
       vec4 mvPos = u_mv * vec4(a_pos, 1.0);
       v_pos = mvPos.xyz;
+      v_worldPos = a_pos;
       v_norm = mat3(u_mv) * a_norm;
-      v_fade = a_fade;
+      v_origPos = a_origPos;
       v_ao = a_ao;
+      v_crack = a_crack;
+      v_faceType = a_faceType;
       gl_Position = u_proj * mvPos;
     }
   `;
 
-  const fsSource = `
-    precision mediump float;
+  const stoneFS = `
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+    #else
+      precision mediump float;
+    #endif
 
     varying vec3 v_norm;
     varying vec3 v_pos;
-    varying float v_fade;
+    varying vec3 v_origPos;
+    varying vec3 v_worldPos;
     varying float v_ao;
+    varying float v_crack;
+    varying float v_faceType;
 
     uniform vec3 u_bg;
     uniform vec3 u_colDark;
     uniform vec3 u_colMid;
     uniform vec3 u_colLight;
     uniform float u_specAmt;
+    uniform float u_grainScale;
+    uniform float u_grainAmp;
+    uniform float u_floorY;
+
+    float hash3(vec3 p) {
+      p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+      p += dot(p, p.yxz + 33.33);
+      return fract((p.x + p.y) * p.z);
+    }
+
+    float vnoise(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(
+          mix(hash3(i + vec3(0.0, 0.0, 0.0)), hash3(i + vec3(1.0, 0.0, 0.0)), f.x),
+          mix(hash3(i + vec3(0.0, 1.0, 0.0)), hash3(i + vec3(1.0, 1.0, 0.0)), f.x),
+          f.y
+        ),
+        mix(
+          mix(hash3(i + vec3(0.0, 0.0, 1.0)), hash3(i + vec3(1.0, 0.0, 1.0)), f.x),
+          mix(hash3(i + vec3(0.0, 1.0, 1.0)), hash3(i + vec3(1.0, 1.0, 1.0)), f.x),
+          f.y
+        ),
+        f.z
+      );
+    }
 
     void main() {
       vec3 n = normalize(v_norm);
@@ -444,33 +510,104 @@
 
       vec3 viewDir = normalize(-v_pos);
 
-      vec3 lKey  = normalize(vec3(0.46, 0.84, 0.54));
-      vec3 lFill = normalize(vec3(-0.76, -0.15, 0.45));
-      vec3 lRim  = normalize(vec3(0.12, -0.68, -0.72));
+      float n1 = vnoise(v_origPos * u_grainScale);
+      float n2 = vnoise(v_origPos * (u_grainScale * 2.7) + vec3(11.3, 4.7, 8.1));
+      float grain = (n1 * 0.62 + n2 * 0.38) - 0.5;
+      float pore = smoothstep(0.76, 0.94, n2);
+
+      vec3 lKey  = normalize(vec3(0.46, 0.85, 0.52));
+      vec3 lFill = normalize(vec3(-0.76, -0.14, 0.44));
+      vec3 lRim  = normalize(vec3(0.10, -0.65, -0.75));
 
       float diffKey  = max(dot(n, lKey), 0.0);
       float diffFill = max(dot(n, lFill), 0.0);
       float diffRim  = max(dot(n, lRim), 0.0);
 
       vec3 hKey = normalize(lKey + viewDir);
-      float spec = pow(max(dot(n, hKey), 0.0), 22.0) * u_specAmt;
+      float spec = pow(max(dot(n, hKey), 0.0), 20.0) * u_specAmt * (1.0 - pore * 0.6);
       float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
       float hemi = n.y * 0.5 + 0.5;
 
+      float floorProx = smoothstep(0.0, 0.28, v_worldPos.y - u_floorY);
+      float floorBounce = mix(0.84, 1.0, floorProx);
+
       vec3 col;
-      if (front) {
-        float ao = mix(0.26, 1.0, clamp(v_ao, 0.0, 1.0));
-        float lit = clamp((0.10 + hemi * 0.16 + diffKey * 0.74 + diffFill * 0.22 + diffRim * 0.10) * ao, 0.0, 1.0);
+      if (!front) {
+        vec3 inner = u_colDark * 0.38;
+        float shade = 0.35 + diffKey * 0.4 + diffFill * 0.2;
+        col = inner * shade;
+      } else {
+        float ao = mix(0.28, 1.0, clamp(v_ao, 0.0, 1.0)) * floorBounce;
+        float lit = (0.11 + hemi * 0.16 + diffKey * 0.72 + diffFill * 0.22 + diffRim * 0.10) * ao;
+        lit = clamp(lit + grain * u_grainAmp - pore * (u_grainAmp * 0.48), 0.0, 1.0);
+        lit *= (1.0 - v_crack * 0.26);
+
         col = mix(u_colDark, u_colMid, smoothstep(0.06, 0.55, lit));
         col = mix(col, u_colLight, smoothstep(0.52, 0.98, lit));
-        col += vec3((spec + fresnel * 0.09) * ao);
-      } else {
-        vec3 inner = vec3(0.11, 0.11, 0.115);
-        float shade = 0.35 + diffKey * 0.45 + diffFill * 0.20;
-        col = inner * shade;
+        col += vec3((spec + fresnel * 0.08) * ao);
+
+        if (v_faceType > 0.5) {
+          col *= (0.74 + grain * 0.14);
+        }
       }
 
-      col = mix(col, u_bg, clamp(v_fade, 0.0, 1.0));
+      float distFog = smoothstep(8.0, 17.0, length(v_pos));
+      col = mix(col, u_bg, distFog * 0.50);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const floorVS = `
+    attribute vec3 a_pos;
+    uniform mat4 u_mv;
+    uniform mat4 u_proj;
+    varying vec3 v_worldPos;
+    void main() {
+      v_worldPos = a_pos;
+      gl_Position = u_proj * (u_mv * vec4(a_pos, 1.0));
+    }
+  `;
+
+  const floorFS = `
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+    #else
+      precision mediump float;
+    #endif
+
+    varying vec3 v_worldPos;
+    uniform vec3 u_bg;
+    uniform float u_massRatio;
+    uniform float u_rubbleRatio;
+    uniform float u_footRx;
+    uniform float u_footRz;
+
+    float hash2(vec2 p) {
+      p = fract(p * vec2(123.34, 456.21));
+      p += dot(p, p + 45.32);
+      return fract(p.x * p.y);
+    }
+
+    void main() {
+      vec2 xz = v_worldPos.xz;
+      float r = length(xz);
+
+      float horizon = smoothstep(2.4, 8.8, r);
+      vec3 floorCol = mix(u_bg * 0.962, u_bg, horizon);
+
+      vec2 footD = vec2(xz.x / max(0.35, u_footRx), xz.y / max(0.35, u_footRz));
+      float coreShadow = exp(-dot(footD, footD) * 1.45) * (0.21 * u_massRatio);
+
+      vec2 castOff = xz - vec2(-0.36, -0.32);
+      float castShadow = exp(-dot(castOff, castOff) * 0.95) * (0.09 * u_massRatio);
+
+      float rubbleShadow = exp(-dot(xz, xz) * 0.58) * (0.11 * u_rubbleRatio);
+
+      float dust = (hash2(floor(xz * 48.0)) - 0.5) * 0.012 * exp(-r * 0.7) * (0.3 + u_rubbleRatio * 0.7);
+      float totalShadow = clamp(coreShadow + castShadow + rubbleShadow, 0.0, 0.35);
+
+      vec3 col = floorCol * (1.0 - totalShadow) + vec3(dust);
       gl_FragColor = vec4(col, 1.0);
     }
   `;
@@ -485,42 +622,92 @@
     return sh;
   }
 
-  const prog = gl.createProgram();
-  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
-  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
-  gl.linkProgram(prog);
-  gl.useProgram(prog);
+  function createProgram(vsSrc, fsSrc, attribs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    for (let i = 0; i < attribs.length; i++) {
+      gl.bindAttribLocation(p, i, attribs[i]);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
 
-  const locPos = gl.getAttribLocation(prog, 'a_pos');
-  const locNorm = gl.getAttribLocation(prog, 'a_norm');
-  const locFade = gl.getAttribLocation(prog, 'a_fade');
-  const locAo = gl.getAttribLocation(prog, 'a_ao');
-  const uMv = gl.getUniformLocation(prog, 'u_mv');
-  const uProj = gl.getUniformLocation(prog, 'u_proj');
-  const uBg = gl.getUniformLocation(prog, 'u_bg');
-  const uColDark = gl.getUniformLocation(prog, 'u_colDark');
-  const uColMid = gl.getUniformLocation(prog, 'u_colMid');
-  const uColLight = gl.getUniformLocation(prog, 'u_colLight');
-  const uSpecAmt = gl.getUniformLocation(prog, 'u_specAmt');
+  const stoneProg = createProgram(stoneVS, stoneFS, ['a_pos', 'a_norm', 'a_origPos', 'a_ao', 'a_crack', 'a_faceType']);
+  const floorProg = createProgram(floorVS, floorFS, ['a_pos']);
 
-  gl.uniform3f(uBg, BG_R, BG_G, BG_B);
+  const sUniforms = {
+    mv: gl.getUniformLocation(stoneProg, 'u_mv'),
+    proj: gl.getUniformLocation(stoneProg, 'u_proj'),
+    bg: gl.getUniformLocation(stoneProg, 'u_bg'),
+    colDark: gl.getUniformLocation(stoneProg, 'u_colDark'),
+    colMid: gl.getUniformLocation(stoneProg, 'u_colMid'),
+    colLight: gl.getUniformLocation(stoneProg, 'u_colLight'),
+    specAmt: gl.getUniformLocation(stoneProg, 'u_specAmt'),
+    grainScale: gl.getUniformLocation(stoneProg, 'u_grainScale'),
+    grainAmp: gl.getUniformLocation(stoneProg, 'u_grainAmp'),
+    floorY: gl.getUniformLocation(stoneProg, 'u_floorY')
+  };
+
+  const fUniforms = {
+    mv: gl.getUniformLocation(floorProg, 'u_mv'),
+    proj: gl.getUniformLocation(floorProg, 'u_proj'),
+    bg: gl.getUniformLocation(floorProg, 'u_bg'),
+    massRatio: gl.getUniformLocation(floorProg, 'u_massRatio'),
+    rubbleRatio: gl.getUniformLocation(floorProg, 'u_rubbleRatio'),
+    footRx: gl.getUniformLocation(floorProg, 'u_footRx'),
+    footRz: gl.getUniformLocation(floorProg, 'u_footRz')
+  };
+
+  gl.useProgram(stoneProg);
+  gl.uniform3f(sUniforms.bg, BG_R, BG_G, BG_B);
+  gl.uniform1f(sUniforms.floorY, FLOOR_Y);
 
   if (matType === 0) {
-    gl.uniform3f(uColDark,  0.34, 0.345, 0.355);
-    gl.uniform3f(uColMid,   0.77, 0.765, 0.748);
-    gl.uniform3f(uColLight, 0.98, 0.975, 0.962);
-    gl.uniform1f(uSpecAmt,  0.08);
+    // ライムストーン・石膏（背景に対して陰影がはっきり立つコントラスト調整）
+    gl.uniform3f(sUniforms.colDark,  0.30, 0.305, 0.315);
+    gl.uniform3f(sUniforms.colMid,   0.74, 0.735, 0.718);
+    gl.uniform3f(sUniforms.colLight, 0.975, 0.970, 0.955);
+    gl.uniform1f(sUniforms.specAmt,  0.07);
+    gl.uniform1f(sUniforms.grainScale, 15.0);
+    gl.uniform1f(sUniforms.grainAmp, 0.14);
   } else if (matType === 1) {
-    gl.uniform3f(uColDark,  0.18, 0.185, 0.192);
-    gl.uniform3f(uColMid,   0.46, 0.458, 0.448);
-    gl.uniform3f(uColLight, 0.72, 0.715, 0.702);
-    gl.uniform1f(uSpecAmt,  0.10);
+    // コンクリート・安山岩
+    gl.uniform3f(sUniforms.colDark,  0.18, 0.184, 0.190);
+    gl.uniform3f(sUniforms.colMid,   0.47, 0.466, 0.455);
+    gl.uniform3f(sUniforms.colLight, 0.74, 0.735, 0.720);
+    gl.uniform1f(sUniforms.specAmt,  0.09);
+    gl.uniform1f(sUniforms.grainScale, 11.5);
+    gl.uniform1f(sUniforms.grainAmp, 0.19);
   } else {
-    gl.uniform3f(uColDark,  0.06, 0.062, 0.068);
-    gl.uniform3f(uColMid,   0.18, 0.182, 0.190);
-    gl.uniform3f(uColLight, 0.38, 0.382, 0.390);
-    gl.uniform1f(uSpecAmt,  0.18);
+    // 玄武岩・黒鉛
+    gl.uniform3f(sUniforms.colDark,  0.055, 0.058, 0.064);
+    gl.uniform3f(sUniforms.colMid,   0.185, 0.188, 0.196);
+    gl.uniform3f(sUniforms.colLight, 0.40, 0.402, 0.412);
+    gl.uniform1f(sUniforms.specAmt,  0.19);
+    gl.uniform1f(sUniforms.grainScale, 19.0);
+    gl.uniform1f(sUniforms.grainAmp, 0.15);
   }
+
+  gl.useProgram(floorProg);
+  gl.uniform3f(fUniforms.bg, BG_R, BG_G, BG_B);
+
+  // 床面クアッドVBO（上面+YがCCW表）
+  const floorSize = 11.0;
+  const floorVerts = new Float32Array([
+    -floorSize, FLOOR_Y, -floorSize,
+    -floorSize, FLOOR_Y,  floorSize,
+     floorSize, FLOOR_Y,  floorSize,
+    -floorSize, FLOOR_Y, -floorSize,
+     floorSize, FLOOR_Y,  floorSize,
+     floorSize, FLOOR_Y, -floorSize
+  ]);
+  const floorVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, floorVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, floorVerts, gl.STATIC_DRAW);
 
   // =========================================================================
   // 5. SDFプリミティブ＆6系統のプロシージャル彫刻ビルダー
@@ -564,18 +751,17 @@
   }
 
   function createSculptureSDF() {
-    const leanZ = range(-0.08, 0.08);
-    const leanX = range(-0.06, 0.06);
+    const leanZ = range(-0.07, 0.07);
+    const leanX = range(-0.05, 0.05);
     const strataOn = rand() < 0.35;
     const strataFreq = range(14, 24);
-    const strataAmp = range(0.008, 0.016);
+    const strataAmp = range(0.008, 0.015);
 
     let shapeFn;
 
     if (arch === 0) {
-      // CL: 裂かれたモノリス
       const bx = range(0.56, 0.78);
-      const by = range(1.06, 1.28);
+      const by = range(1.06, 1.26);
       const bz = range(0.46, 0.68);
       const taper = range(-0.14, 0.16);
       const twist = range(-0.22, 0.22);
@@ -588,14 +774,14 @@
         planes.push({ nx: nx / l, ny: ny / l, nz: nz / l, d: range(0.58, 0.88) });
       }
 
-      const cleftY = range(-0.35, 0.35);
+      const cleftY = range(-0.32, 0.35);
       const cleftSide = rand() < 0.5 ? 1 : -1;
-      const cleftTilt = range(-0.28, 0.28);
-      const cleftH = range(0.09, 0.17);
+      const cleftTilt = range(-0.26, 0.26);
+      const cleftH = range(0.09, 0.16);
       const hasWindow = rand() < 0.55;
-      const winY = -cleftY * 0.7 + range(-0.2, 0.2);
+      const winY = -cleftY * 0.7 + range(-0.18, 0.18);
       const winW = range(0.18, 0.28);
-      const winH = range(0.24, 0.42);
+      const winH = range(0.24, 0.40);
 
       shapeFn = (x, y, z) => {
         const [rx, rz] = rotY2(x, z, y * twist);
@@ -604,70 +790,60 @@
 
         for (let i = 0; i < planes.length; i++) {
           const p = planes[i];
-          const pd = rx * p.nx + y * p.ny + rz * p.nz - p.d;
-          d = smax(d, pd, 0.04);
+          d = smax(d, rx * p.nx + y * p.ny + rz * p.nz - p.d, 0.04);
         }
-
         const [cx, cy] = rotZ2(rx - cleftSide * (bx * 0.42), y - cleftY, cleftTilt);
-        const cleft = sdRoundBox(cx, cy, rz, bx * 0.72, cleftH, bz * 1.4, 0.025);
-        d = smax(d, -cleft, 0.035);
+        d = smax(d, -sdRoundBox(cx, cy, rz, bx * 0.72, cleftH, bz * 1.4, 0.025), 0.035);
 
         if (hasWindow) {
-          const win = sdRoundBox(rx - (-cleftSide * 0.08), y - winY, rz, winW, winH, bz * 1.6, 0.04);
-          d = smax(d, -win, 0.045);
+          d = smax(d, -sdRoundBox(rx - (-cleftSide * 0.08), y - winY, rz, winW, winH, bz * 1.6, 0.04), 0.045);
         }
         return d * 0.92;
       };
     } else if (arch === 1) {
-      // VD: 穿たれた有機体
-      const rx = range(0.76, 0.96);
-      const ry = range(1.12, 1.32);
+      const rx = range(0.76, 0.95);
+      const ry = range(1.10, 1.30);
       const rz = range(0.54, 0.72);
-      const bend = range(-0.26, 0.26);
-      const twist = range(-0.42, 0.42);
+      const bend = range(-0.24, 0.24);
+      const twist = range(-0.40, 0.40);
       const flatTop = rand() < 0.45;
 
       const h1x = range(-0.16, 0.16);
-      const h1y = range(-0.18, 0.24);
-      const h1r = range(0.24, 0.36);
+      const h1y = range(-0.16, 0.24);
+      const h1r = range(0.24, 0.35);
       const h1Ang = range(-0.35, 0.35);
 
       const hasSecondHole = rand() < 0.6;
       const h2x = -h1x + (h1x >= 0 ? -0.22 : 0.22);
-      const h2y = h1y > 0 ? range(-0.62, -0.32) : range(0.32, 0.62);
+      const h2y = h1y > 0 ? range(-0.60, -0.32) : range(0.32, 0.60);
       const h2r = range(0.16, 0.24);
 
       const scoopSide = rand() < 0.5 ? 1 : -1;
-      const scoopY = range(-0.35, 0.35);
-      const scoopR = range(0.45, 0.62);
+      const scoopY = range(-0.32, 0.32);
+      const scoopR = range(0.44, 0.60);
 
       shapeFn = (x, y, z) => {
         const bx = x - Math.sin(y * 1.4) * bend * 0.45;
         const [tx, tz] = rotY2(bx, z, y * twist);
         let d = sdEllipsoid(tx, y, tz, rx, ry, rz);
 
-        d = smax(d, -(y + ry * 0.86), 0.08);
+        d = smax(d, -(y + ry * 0.85), 0.08);
         if (flatTop) d = smax(d, y - ry * 0.84, 0.09);
 
         const [hx, hz] = rotY2(tx - h1x, tz, h1Ang);
-        const hole1 = sdCylZ(hx, (y - h1y) * 0.82, hz, h1r, 2.0);
-        d = smax(d, -hole1, 0.13);
+        d = smax(d, -sdCylZ(hx, (y - h1y) * 0.82, hz, h1r, 2.0), 0.13);
 
         if (hasSecondHole) {
-          const hole2 = sdCylZ(tx - h2x, y - h2y, tz, h2r, 2.0);
-          d = smax(d, -hole2, 0.10);
+          d = smax(d, -sdCylZ(tx - h2x, y - h2y, tz, h2r, 2.0), 0.10);
         }
-
         const scoop = Math.hypot(tx - scoopSide * (rx * 0.92), y - scoopY, tz - 0.25) - scoopR;
         d = smax(d, -scoop, 0.16);
-
         return d * 0.88;
       };
     } else if (arch === 2) {
-      // TT: 積層する碑
       const count = 3 + Math.floor(rand() * 3);
       const segs = [];
-      const totalH = range(2.15, 2.48);
+      const totalH = range(2.12, 2.42);
       const stepH = totalH / count;
       let curY = -totalH * 0.5 + stepH * 0.5;
 
@@ -675,20 +851,20 @@
         segs.push({
           kind: Math.floor(rand() * 3),
           y: curY,
-          ox: range(-0.14, 0.14),
-          oz: range(-0.14, 0.14),
+          ox: range(-0.13, 0.13),
+          oz: range(-0.13, 0.13),
           sx: range(0.42, 0.72),
           sy: stepH * range(0.58, 0.72),
           sz: range(0.42, 0.72),
           rot: range(-0.8, 0.8),
-          tilt: range(-0.22, 0.22)
+          tilt: range(-0.20, 0.20)
         });
         curY += stepH * 0.92;
       }
-      const blendK = range(0.05, 0.13);
+      const blendK = range(0.05, 0.12);
 
       shapeFn = (x, y, z) => {
-        let d = sdRoundBox(x, y, z, 0.22, totalH * 0.44, 0.22, 0.05);
+        let d = sdRoundBox(x, y, z, 0.24, totalH * 0.44, 0.24, 0.05);
         for (let i = 0; i < segs.length; i++) {
           const s = segs[i];
           const [rx, rz] = rotY2(x - s.ox, z - s.oz, s.rot);
@@ -706,19 +882,17 @@
         return d * 0.9;
       };
     } else if (arch === 3) {
-      // ZG: 断層の碑
       const tierCount = 3 + Math.floor(rand() * 2);
       const tiers = [];
       for (let i = 0; i < tierCount; i++) {
         const t = i / (tierCount - 1);
-        const w = range(0.45, 0.88) * (1.12 - t * 0.34);
-        const d = range(0.42, 0.78) * (1.08 - t * 0.25);
-        const h = range(0.32, 0.48);
         tiers.push({
-          ox: range(-0.24, 0.24) * (i === 0 ? 0.3 : 1.0),
-          oy: -0.78 + t * 1.52,
-          oz: range(-0.22, 0.22) * (i === 0 ? 0.3 : 1.0),
-          w, h, d,
+          ox: range(-0.22, 0.22) * (i === 0 ? 0.3 : 1.0),
+          oy: -0.78 + t * 1.50,
+          oz: range(-0.20, 0.20) * (i === 0 ? 0.3 : 1.0),
+          w: range(0.45, 0.86) * (1.12 - t * 0.34),
+          h: range(0.32, 0.46),
+          d: range(0.42, 0.76) * (1.08 - t * 0.25),
           rot: (rand() < 0.35 ? range(-0.4, 0.4) : 0)
         });
       }
@@ -732,20 +906,17 @@
         for (let i = 0; i < tiers.length; i++) {
           const tr = tiers[i];
           const [rx, rz] = rotY2(x - tr.ox, z - tr.oz, tr.rot);
-          const bd = sdRoundBox(rx, y - tr.oy, rz, tr.w, tr.h, tr.d, 0.035);
-          d = smin(d, bd, 0.04);
+          d = smin(d, sdRoundBox(rx, y - tr.oy, rz, tr.w, tr.h, tr.d, 0.035), 0.04);
         }
-        const shear = x * sx + y * sy + z * sz - shearD;
-        d = smax(d, shear, 0.03);
+        d = smax(d, x * sx + y * sy + z * sz - shearD, 0.03);
         return d * 0.92;
       };
     } else if (arch === 4) {
-      // TW: ねじれた柱体
       const sides = [3, 4, 5, 6][Math.floor(rand() * 4)];
-      const baseR = range(0.62, 0.82);
-      const topScale = range(0.55, 1.15);
-      const halfH = range(1.12, 1.32);
-      const twistRate = range(0.55, 1.15) * (rand() < 0.5 ? 1 : -1);
+      const baseR = range(0.62, 0.80);
+      const topScale = range(0.55, 1.14);
+      const halfH = range(1.10, 1.28);
+      const twistRate = range(0.55, 1.12) * (rand() < 0.5 ? 1 : -1);
       const angles = [];
       for (let k = 0; k < sides; k++) {
         const a = (k / sides) * Math.PI * 2;
@@ -754,46 +925,38 @@
 
       const scoopOn = rand() < 0.72;
       const scoopX = range(0.48, 0.72) * (rand() < 0.5 ? 1 : -1);
-      const scoopY = range(-0.35, 0.35);
-      const scoopZ = range(-0.35, 0.35);
-      const scoopR = range(0.42, 0.62);
-
-      const topTiltX = range(-0.45, 0.45);
-      const topTiltZ = range(-0.45, 0.45);
+      const scoopY = range(-0.32, 0.32);
+      const scoopZ = range(-0.32, 0.32);
+      const scoopR = range(0.42, 0.60);
+      const topTiltX = range(-0.42, 0.42);
+      const topTiltZ = range(-0.42, 0.42);
 
       shapeFn = (x, y, z) => {
         const [rx, rz] = rotY2(x, z, y * twistRate);
         const rHere = baseR * (1.0 + (y / halfH) * (topScale - 1.0) * 0.5);
-
         let d = -1e5;
         for (let k = 0; k < sides; k++) {
-          const pd = rx * angles[k][0] + rz * angles[k][1] - rHere;
-          d = smax(d, pd, 0.055);
+          d = smax(d, rx * angles[k][0] + rz * angles[k][1] - rHere, 0.055);
         }
-
         const topPlane = (y - halfH * 0.92) + x * topTiltX + z * topTiltZ;
-        const botPlane = -(y + halfH);
         d = smax(d, topPlane * 0.85, 0.04);
-        d = smax(d, botPlane, 0.04);
-
+        d = smax(d, -(y + halfH), 0.04);
         if (scoopOn) {
-          const sc = Math.hypot(x - scoopX, y - scoopY, z - scoopZ) - scoopR;
-          d = smax(d, -sc, 0.08);
+          d = smax(d, -(Math.hypot(x - scoopX, y - scoopY, z - scoopZ) - scoopR), 0.08);
         }
         return d * 0.84;
       };
     } else {
-      // AR: 支え合う塊
-      const spread = range(0.46, 0.62);
-      const leanIn = range(0.16, 0.30);
+      const spread = range(0.46, 0.60);
+      const leanIn = range(0.16, 0.28);
       const pierW = range(0.28, 0.38);
-      const pierD = range(0.42, 0.58);
-      const pierH = range(1.02, 1.20);
-      const lintelY = range(0.58, 0.78);
-      const lintelW = range(0.84, 1.04);
-      const lintelH = range(0.28, 0.42);
+      const pierD = range(0.42, 0.56);
+      const pierH = range(1.02, 1.18);
+      const lintelY = range(0.58, 0.76);
+      const lintelW = range(0.84, 1.02);
+      const lintelH = range(0.28, 0.40);
       const lintelTilt = range(-0.18, 0.18);
-      const asym = range(-0.14, 0.14);
+      const asym = range(-0.13, 0.13);
 
       shapeFn = (x, y, z) => {
         const [lx, ly] = rotZ2(x + spread, y + 0.08, -leanIn);
@@ -815,7 +978,7 @@
       const [pz, py2] = rotZ2(z, py, leanX);
       let d = shapeFn(px, py2, pz);
       if (strataOn) d += Math.sin(py2 * strataFreq) * strataAmp;
-      const bound = sdBox(x, y, z, 1.40, 1.40, 1.40);
+      const bound = sdBox(x, y, z, 1.38, 1.38, 1.38);
       return Math.max(d, bound);
     };
   }
@@ -832,11 +995,11 @@
   }
 
   // =========================================================================
-  // 6. Naive Surface Nets による等値面メッシュ抽出＋AO焼き込み
+  // 6. Surface Nets 抽出 ＋ 接地アライメント ＋ 3D石片プリズム構築
   // =========================================================================
-  const N = 34;
+  const N = 29;
   const G = N + 1;
-  const HALF = 1.62;
+  const HALF = 1.60;
   const STEP = (HALF * 2) / N;
 
   const field = new Float32Array(G * G * G);
@@ -865,6 +1028,10 @@
     [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
     [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]
   ];
+
+  let minXAll = Infinity, maxXAll = -Infinity;
+  let minYAll = Infinity, maxYAll = -Infinity;
+  let minZAll = Infinity, maxZAll = -Infinity;
 
   for (let z = 0; z < N; z++) {
     for (let y = 0; y < N; y++) {
@@ -915,7 +1082,14 @@
         const ao1 = evalSDF(px + gn[0] * 0.08, py + gn[1] * 0.08, pz + gn[2] * 0.08) / 0.08;
         const ao2 = evalSDF(px + gn[0] * 0.22, py + gn[1] * 0.22, pz + gn[2] * 0.22) / 0.22;
         const ao3 = evalSDF(px + gn[0] * 0.45, py + gn[1] * 0.45, pz + gn[2] * 0.45) / 0.45;
-        const ao = Math.max(0.0, Math.min(1.0, (ao1 * 0.45 + ao2 * 0.35 + ao3 * 0.20)));
+        const ao = Math.max(0.0, Math.min(1.0, ao1 * 0.45 + ao2 * 0.35 + ao3 * 0.20));
+
+        if (px < minXAll) minXAll = px;
+        if (px > maxXAll) maxXAll = px;
+        if (py < minYAll) minYAll = py;
+        if (py > maxYAll) maxYAll = py;
+        if (pz < minZAll) minZAll = pz;
+        if (pz > maxZAll) maxZAll = pz;
 
         const idx = verts.length;
         verts.push([px, py, pz]);
@@ -926,14 +1100,34 @@
     }
   }
 
-  // 7. 崩壊順序の決定
+  const centerX = (minXAll + maxXAll) * 0.5;
+  const centerZ = (minZAll + maxZAll) * 0.5;
+  const footRx = Math.max(0.45, (maxXAll - minXAll) * 0.55);
+  const footRz = Math.max(0.45, (maxZAll - minZAll) * 0.55);
+  const shiftY = FLOOR_Y - minYAll + 0.002;
+
+  for (let i = 0; i < verts.length; i++) {
+    verts[i][0] -= centerX;
+    verts[i][1] += shiftY;
+    verts[i][2] -= centerZ;
+  }
+
+  gl.useProgram(floorProg);
+  gl.uniform1f(fUniforms.footRx, footRx);
+  gl.uniform1f(fUniforms.footRz, footRz);
+
   const decayMode = Math.floor(rand() * 3);
-  let dx = range(-1, 1), dy = range(0.3, 1.0), dz = range(-1, 1);
-  const dLen = Math.hypot(dx, dy, dz) || 1;
-  dx /= dLen; dy /= dLen; dz /= dLen;
-  const epiX = range(-0.7, 0.7), epiY = range(-0.7, 0.8), epiZ = range(-0.7, 0.7);
+  let ddx = range(-1, 1), ddy = range(0.3, 1.0), ddz = range(-1, 1);
+  const ddLen = Math.hypot(ddx, ddy, ddz) || 1;
+  ddx /= ddLen; ddy /= ddLen; ddz /= ddLen;
+  const epiX = range(-0.6, 0.6), epiY = range(-0.5, 0.9), epiZ = range(-0.6, 0.6);
 
   const triangles = [];
+
+  function normalize3(x, y, z) {
+    const l = Math.hypot(x, y, z) || 1;
+    return [x / l, y / l, z / l];
+  }
 
   function pushTriangle(i0, i1, i2) {
     const a = verts[i0], b = verts[i1], c = verts[i2];
@@ -950,11 +1144,11 @@
     const blendN = (vn) => {
       const dp = vn[0] * fnx + vn[1] * fny + vn[2] * fnz;
       const wFace = dp < 0.78 ? 0.88 : 0.28;
-      let nx = vn[0] * (1 - wFace) + fnx * wFace;
-      let ny = vn[1] * (1 - wFace) + fny * wFace;
-      let nz = vn[2] * (1 - wFace) + fnz * wFace;
-      const l = Math.hypot(nx, ny, nz) || 1;
-      return [nx / l, ny / l, nz / l];
+      return normalize3(
+        vn[0] * (1 - wFace) + fnx * wFace,
+        vn[1] * (1 - wFace) + fny * wFace,
+        vn[2] * (1 - wFace) + fnz * wFace
+      );
     };
     const hna = blendN(na), hnb = blendN(nb), hnc = blendN(nc);
 
@@ -962,38 +1156,54 @@
     const cy = (a[1] + b[1] + c[1]) / 3;
     const cz = (a[2] + b[2] + c[2]) / 3;
 
+    const p0x = a[0] - cx, p0y = a[1] - cy, p0z = a[2] - cz;
+    const p1x = b[0] - cx, p1y = b[1] - cy, p1z = b[2] - cz;
+    const p2x = c[0] - cx, p2y = c[1] - cy, p2z = c[2] - cz;
+
+    const th = 0.052 + rand() * 0.048;
+    const taper = 0.84;
+    const q0x = p0x * taper - fnx * th, q0y = p0y * taper - fny * th, q0z = p0z * taper - fnz * th;
+    const q1x = p1x * taper - fnx * th, q1y = p1y * taper - fny * th, q1z = p1z * taper - fnz * th;
+    const q2x = p2x * taper - fnx * th, q2y = p2y * taper - fny * th, q2z = p2z * taper - fnz * th;
+
+    const sideNorm = (ax, ay, az, bx, by, bz, qx, qy, qz) => {
+      const ux = qx - ax, uy = qy - ay, uz = qz - az;
+      const vx = bx - ax, vy = by - ay, vz = bz - az;
+      return normalize3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+    };
+    const sn0 = sideNorm(p0x, p0y, p0z, p1x, p1y, p1z, q0x, q0y, q0z);
+    const sn1 = sideNorm(p1x, p1y, p1z, p2x, p2y, p2z, q1x, q1y, q1z);
+    const sn2 = sideNorm(p2x, p2y, p2z, p0x, p0y, p0z, q2x, q2y, q2z);
+
     let baseOrder;
     if (decayMode === 0) {
-      baseOrder = 1.0 - ((cx * dx + cy * dy + cz * dz) * 0.36 + 0.5);
+      baseOrder = 1.0 - ((cx * ddx + (cy - (FLOOR_Y + 1.1)) * ddy + cz * ddz) * 0.36 + 0.5);
     } else if (decayMode === 1) {
       baseOrder = Math.hypot(cx - epiX, cy - epiY, cz - epiZ) / 2.4;
     } else {
-      baseOrder = 1.0 - Math.min(1.0, Math.hypot(cx, cy * 0.85, cz) / 1.45);
+      baseOrder = 1.0 - Math.min(1.0, Math.hypot(cx, (cy - (FLOOR_Y + 1.1)) * 0.85, cz) / 1.45);
     }
-    const order = Math.max(0.01, Math.min(0.99, baseOrder * 0.76 + rand() * 0.24));
-    const alreadyGone = order < wear;
+    const order = Math.max(0.015, Math.min(0.99, baseOrder * 0.74 + rand() * 0.26));
 
     triangles.push({
-      lv: [
-        a[0] - cx, a[1] - cy, a[2] - cz,
-        b[0] - cx, b[1] - cy, b[2] - cz,
-        c[0] - cx, c[1] - cy, c[2] - cz
-      ],
-      vn: [
-        hna[0], hna[1], hna[2],
-        hnb[0], hnb[1], hnb[2],
-        hnc[0], hnc[1], hnc[2]
-      ],
+      lv: [p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z],
+      bv: [q0x, q0y, q0z, q1x, q1y, q1z, q2x, q2y, q2z],
+      ov: [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]],
+      vn: [hna[0], hna[1], hna[2], hnb[0], hnb[1], hnb[2], hnc[0], hnc[1], hnc[2]],
+      sn: [sn0[0], sn0[1], sn0[2], sn1[0], sn1[1], sn1[2], sn2[0], sn2[1], sn2[2]],
       ao: [vAOs[i0], vAOs[i1], vAOs[i2]],
       ox: cx, oy: cy, oz: cz,
       px: cx, py: cy, pz: cz,
       nx: fnx, ny: fny, nz: fnz,
+      th,
       order,
-      state: alreadyGone ? 2 : 0,
+      erosion: 0,
+      creaked: false,
+      state: 0,
       vx: 0, vy: 0, vz: 0,
       rx: 0, ry: 0, rz: 0,
       vrx: 0, vry: 0, vrz: 0,
-      life: alreadyGone ? 0 : 1
+      bounces: 0
     });
   }
 
@@ -1048,28 +1258,195 @@
     }
   }
 
+  // =========================================================================
+  // 7. 3層VBO構成（本体表面 ／ 亀裂・崩落中の立体石片 ／ 床に堆積した静的瓦礫）
+  // =========================================================================
   const triCount = triangles.length;
-  const FLOATS_PER_VERT = 8;
-  const vertexData = new Float32Array(triCount * 3 * FLOATS_PER_VERT);
+  const FLOATS_PER_VERT = 12;
+  const STRIDE = FLOATS_PER_VERT * 4;
+  const PRISM_VERTS = 24;
 
-  const vbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, vertexData, gl.DYNAMIC_DRAW);
+  const intactData = new Float32Array(triCount * 3 * FLOATS_PER_VERT);
+  const intactVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, intactVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, intactData, gl.DYNAMIC_DRAW);
 
-  const stride = FLOATS_PER_VERT * 4;
-  gl.enableVertexAttribArray(locPos);
-  gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, stride, 0);
-  gl.enableVertexAttribArray(locNorm);
-  gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, stride, 3 * 4);
-  gl.enableVertexAttribArray(locFade);
-  gl.vertexAttribPointer(locFade, 1, gl.FLOAT, false, stride, 6 * 4);
-  gl.enableVertexAttribArray(locAo);
-  gl.vertexAttribPointer(locAo, 1, gl.FLOAT, false, stride, 7 * 4);
+  const dynData = new Float32Array(triCount * PRISM_VERTS * FLOATS_PER_VERT);
+  const dynVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, dynData.byteLength, gl.DYNAMIC_DRAW);
 
-  gl.enable(gl.DEPTH_TEST);
-  gl.disable(gl.CULL_FACE);
+  const settledVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, settledVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, triCount * PRISM_VERTS * FLOATS_PER_VERT * 4, gl.STATIC_DRAW);
 
-  // 8. 行列ユーティリティ
+  const shardScratch = new Float32Array(PRISM_VERTS * FLOATS_PER_VERT);
+  let settledCount = 0;
+  let intactCount = triCount;
+
+  const HM = 48;
+  const HM_RANGE = 3.2;
+  const heightMap = new Float32Array(HM * HM);
+
+  function sampleFloorHeight(x, z) {
+    const gx = Math.floor(((x + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
+    const gz = Math.floor(((z + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
+    if (gx < 0 || gx >= HM || gz < 0 || gz >= HM) return 0;
+    return heightMap[gz * HM + gx];
+  }
+
+  function depositFloorHeight(x, z, amount) {
+    const gx = Math.floor(((x + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
+    const gz = Math.floor(((z + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
+    if (gx < 1 || gx >= HM - 1 || gz < 1 || gz >= HM - 1) return;
+    const idx = gz * HM + gx;
+    heightMap[idx] = Math.min(0.62, heightMap[idx] + amount);
+    const side = amount * 0.42;
+    heightMap[idx - 1] = Math.min(0.62, heightMap[idx - 1] + side);
+    heightMap[idx + 1] = Math.min(0.62, heightMap[idx + 1] + side);
+    heightMap[idx - HM] = Math.min(0.62, heightMap[idx - HM] + side);
+    heightMap[idx + HM] = Math.min(0.62, heightMap[idx + HM] + side);
+  }
+
+  function rotateVec3(x, y, z, rx, ry, rz) {
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    const y1 = y * cx - z * sx;
+    const z1 = y * sx + z * cx;
+    const x2 = x * cy + z1 * sy;
+    const z2 = -x * sy + z1 * cy;
+    return [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2];
+  }
+
+  // 回転状態の石片6頂点から最下端のローカルY座標を取得（床めり込み防止）
+  function getShardLowestY(tri) {
+    const lv = tri.lv, bv = tri.bv;
+    let minY = Infinity;
+    const check = (x, y, z) => {
+      const p = rotateVec3(x, y, z, tri.rx, tri.ry, tri.rz);
+      if (p[1] < minY) minY = p[1];
+    };
+    check(lv[0], lv[1], lv[2]);
+    check(lv[3], lv[4], lv[5]);
+    check(lv[6], lv[7], lv[8]);
+    check(bv[0], bv[1], bv[2]);
+    check(bv[3], bv[4], bv[5]);
+    check(bv[6], bv[7], bv[8]);
+    return minY;
+  }
+
+  function writePrismToBuffer(buf, offset, tri, crackAmt) {
+    let ptr = offset;
+    const rx = tri.rx, ry = tri.ry, rz = tri.rz;
+    const px = tri.px, py = tri.py, pz = tri.pz;
+    const lv = tri.lv, bv = tri.bv, ov = tri.ov, vn = tri.vn, sn = tri.sn, ao = tri.ao;
+    const hasRot = (rx !== 0 || ry !== 0 || rz !== 0);
+
+    const xform = (x, y, z) => hasRot ? rotateVec3(x, y, z, rx, ry, rz) : [x, y, z];
+
+    const fp0 = xform(lv[0], lv[1], lv[2]);
+    const fp1 = xform(lv[3], lv[4], lv[5]);
+    const fp2 = xform(lv[6], lv[7], lv[8]);
+
+    const bp0 = xform(bv[0], bv[1], bv[2]);
+    const bp1 = xform(bv[3], bv[4], bv[5]);
+    const bp2 = xform(bv[6], bv[7], bv[8]);
+
+    const fn0 = xform(vn[0], vn[1], vn[2]);
+    const fn1 = xform(vn[3], vn[4], vn[5]);
+    const fn2 = xform(vn[6], vn[7], vn[8]);
+    const bn  = xform(-tri.nx, -tri.ny, -tri.nz);
+
+    const s0 = xform(sn[0], sn[1], sn[2]);
+    const s1 = xform(sn[3], sn[4], sn[5]);
+    const s2 = xform(sn[6], sn[7], sn[8]);
+
+    const putV = (p, n, oIdx, aoV, crack, fType) => {
+      buf[ptr++] = px + p[0];
+      buf[ptr++] = py + p[1];
+      buf[ptr++] = pz + p[2];
+      buf[ptr++] = n[0];
+      buf[ptr++] = n[1];
+      buf[ptr++] = n[2];
+      buf[ptr++] = ov[oIdx];
+      buf[ptr++] = ov[oIdx + 1];
+      buf[ptr++] = ov[oIdx + 2];
+      buf[ptr++] = aoV;
+      buf[ptr++] = crack;
+      buf[ptr++] = fType;
+    };
+
+    const avgAo = (ao[0] + ao[1] + ao[2]) / 3;
+
+    putV(fp0, fn0, 0, ao[0], crackAmt, 0.0);
+    putV(fp1, fn1, 3, ao[1], crackAmt, 0.0);
+    putV(fp2, fn2, 6, ao[2], crackAmt, 0.0);
+
+    putV(bp0, bn, 0, avgAo * 0.85, crackAmt, 1.0);
+    putV(bp2, bn, 6, avgAo * 0.85, crackAmt, 1.0);
+    putV(bp1, bn, 3, avgAo * 0.85, crackAmt, 1.0);
+
+    putV(fp0, s0, 0, avgAo, crackAmt, 1.0);
+    putV(bp0, s0, 0, avgAo * 0.8, crackAmt, 1.0);
+    putV(bp1, s0, 3, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp0, s0, 0, avgAo, crackAmt, 1.0);
+    putV(bp1, s0, 3, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp1, s0, 3, avgAo, crackAmt, 1.0);
+
+    putV(fp1, s1, 3, avgAo, crackAmt, 1.0);
+    putV(bp1, s1, 3, avgAo * 0.8, crackAmt, 1.0);
+    putV(bp2, s1, 6, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp1, s1, 3, avgAo, crackAmt, 1.0);
+    putV(bp2, s1, 6, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp2, s1, 6, avgAo, crackAmt, 1.0);
+
+    putV(fp2, s2, 6, avgAo, crackAmt, 1.0);
+    putV(bp2, s2, 6, avgAo * 0.8, crackAmt, 1.0);
+    putV(bp0, s2, 0, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp2, s2, 6, avgAo, crackAmt, 1.0);
+    putV(bp0, s2, 0, avgAo * 0.8, crackAmt, 1.0);
+    putV(fp0, s2, 0, avgAo, crackAmt, 1.0);
+
+    return ptr;
+  }
+
+  function settleShardPermanently(tri) {
+    tri.state = 3;
+    const lowestOff = getShardLowestY(tri);
+    const minCenterY = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.002;
+    if (tri.py < minCenterY) tri.py = minCenterY;
+    depositFloorHeight(tri.px, tri.pz, 0.011);
+    writePrismToBuffer(shardScratch, 0, tri, 0.08);
+    gl.bindBuffer(gl.ARRAY_BUFFER, settledVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, settledCount * PRISM_VERTS * FLOATS_PER_VERT * 4, shardScratch);
+    settledCount++;
+  }
+
+  // 反復閲覧による事前摩耗を床へ配置
+  if (wear > 0) {
+    for (let i = 0; i < triCount; i++) {
+      const tri = triangles[i];
+      if (isTerminalVisit || tri.order < wear) {
+        intactCount--;
+        const fallH = Math.max(0.15, tri.oy - FLOOR_Y);
+        const scatter = (0.14 + fallH * 0.34) * (0.45 + rand() * 0.9);
+        const ang = Math.atan2(tri.oz, tri.ox) + (rand() - 0.5) * 1.1;
+        tri.px = tri.ox * (0.72 + rand() * 0.35) + Math.cos(ang) * scatter;
+        tri.pz = tri.oz * (0.72 + rand() * 0.35) + Math.sin(ang) * scatter;
+        tri.rx = range(-Math.PI, Math.PI);
+        tri.ry = range(-Math.PI, Math.PI);
+        tri.rz = range(-Math.PI, Math.PI);
+        const lowestOff = getShardLowestY(tri);
+        tri.py = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.003;
+        settleShardPermanently(tri);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 8. 行列・カメラ・インタラクション（修正済みオービット行列）
+  // =========================================================================
   function makePerspective(fovRad, aspect, near, far) {
     const f = 1.0 / Math.tan(fovRad * 0.5);
     const nf = 1.0 / (near - far);
@@ -1081,14 +1458,16 @@
     ]);
   }
 
-  function makeModelView(rotX, rotY, dist) {
+  // T(0, 0, -dist) * Rx(+rotX) * Ry(rotY) * T(0, -targetY, 0)
+  // rotX > 0 でカメラが上から見下ろす（y_cam = targetY + dist * sin(rotX)）
+  function makeModelView(rotX, rotY, dist, targetY) {
     const cx = Math.cos(rotX), sx = Math.sin(rotX);
     const cy = Math.cos(rotY), sy = Math.sin(rotY);
     return new Float32Array([
-      cy,       sx * sy,   cx * sy,  0,
-      0,        cx,       -sx,       0,
-      -sy,      sx * cy,   cx * cy,  0,
-      0,        0,        -dist,     1
+      cy,       -sx * sy,   cx * sy,  0,
+      0,         cx,        sx,       0,
+      -sy,      -sx * cy,   cx * cy,  0,
+      0,        -cx * targetY, -sx * targetY - dist, 1
     ]);
   }
 
@@ -1106,31 +1485,17 @@
     return out;
   }
 
-  function rotateVec3(x, y, z, rx, ry, rz) {
-    const cx = Math.cos(rx), sx = Math.sin(rx);
-    const cy = Math.cos(ry), sy = Math.sin(ry);
-    const cz = Math.cos(rz), sz = Math.sin(rz);
-    let y1 = y * cx - z * sx;
-    let z1 = y * sx + z * cx;
-    let x2 = x * cy + z1 * sy;
-    let z2 = -x * sy + z1 * cy;
-    let x3 = x2 * cz - y1 * sz;
-    let y3 = x2 * sz + y1 * cz;
-    return [x3, y3, z2];
-  }
-
-  // 3D空間座標から画面左右位置（パン値 -1〜+1）を算出
   function worldToPan(x, y, z) {
     const vx = mvMat[0] * x + mvMat[4] * y + mvMat[8] * z + mvMat[12];
-    return Math.max(-0.85, Math.min(0.85, vx * 0.55));
+    return Math.max(-0.85, Math.min(0.85, vx * 0.52));
   }
 
-  // 9. レスポンシブ・カメラ設定
   let projMat = new Float32Array(16);
   let mvMat = new Float32Array(16);
   let viewAspect = 1;
-  let camDist = 4.9;
+  let camDist = 5.1;
   let userZoomOffset = 0;
+  let targetY = isTerminalVisit ? FLOOR_Y + 0.25 : FLOOR_Y + 1.05;
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1140,144 +1505,95 @@
     canvas.height = Math.round(h * dpr);
     gl.viewport(0, 0, canvas.width, canvas.height);
     viewAspect = w / h;
-    const baseDist = viewAspect < 1.0 ? Math.min(7.2, 4.9 / Math.max(viewAspect, 0.54)) : 4.7;
-    camDist = Math.max(2.9, Math.min(9.5, baseDist + userZoomOffset));
+    const baseDist = viewAspect < 1.0 ? Math.min(7.4, 5.1 / Math.max(viewAspect, 0.54)) : 4.9;
+    camDist = Math.max(2.7, Math.min(9.5, baseDist + userZoomOffset));
     projMat = makePerspective(36 * Math.PI / 180, viewAspect, 0.1, 45.0);
   }
   window.addEventListener('resize', resize);
   resize();
 
-  // 10. 崩壊シミュレーションと操作
   let rotY = range(-0.85, 0.85) + (rand() < 0.5 ? 0 : Math.PI);
-  let rotX = range(0.08, 0.28);
-  let velRotY = 0.0015;
+  let rotX = isTerminalVisit ? 0.44 : range(0.14, 0.26);
+  let velRotY = isTerminalVisit ? 0.0005 : 0.0013;
   let velRotX = 0;
 
   let decayProgress = wear;
   let gazeLoad = 0;
   let elapsedVisible = 0;
   let lastTime = performance.now();
-  let isDead = false;
+  let isDead = isTerminalVisit;
 
-  function detachTriangle(tri, impulseScale) {
-    if (tri.state !== 0) return;
-    tri.state = 1;
-    const outSpeed = (0.10 + rand() * 0.26) * impulseScale;
-    tri.vx = tri.nx * outSpeed + (rand() - 0.5) * 0.09 * impulseScale;
-    tri.vy = tri.ny * outSpeed + (0.04 + rand() * 0.10) * impulseScale;
-    tri.vz = tri.nz * outSpeed + (rand() - 0.5) * 0.09 * impulseScale;
-    tri.vrx = (rand() - 0.5) * 2.1 * impulseScale;
-    tri.vry = (rand() - 0.5) * 2.1 * impulseScale;
-    tri.vrz = (rand() - 0.5) * 2.1 * impulseScale;
-  }
+  let gazeNdcX = 0;
+  let gazeNdcY = 0;
+  let isHoldingGaze = false;
 
-  function shatterAtScreen(clientX, clientY) {
-    if (isDead) return;
-    const ndcX = (clientX / window.innerWidth) * 2 - 1;
-    const ndcY = 1 - (clientY / window.innerHeight) * 2;
-    const mvp = multiplyMat4(projMat, mvMat);
-
-    let bestIdx = -1;
-    let bestZ = Infinity;
-    const hitRadius = 0.12;
-
-    for (let i = 0; i < triCount; i++) {
-      const tri = triangles[i];
-      if (tri.state !== 0) continue;
-      const x = tri.px, y = tri.py, z = tri.pz;
-      const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
-      const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
-      const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
-      const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-      if (cw <= 0.001) continue;
-      const sx = cx / cw;
-      const sy = cy / cw;
-      const sz = cz / cw;
-      if (sz < -1 || sz > 1) continue;
-      const adx = (sx - ndcX) * Math.min(viewAspect, 1.8);
-      const ady = sy - ndcY;
-      if (adx * adx + ady * ady < hitRadius * hitRadius && sz < bestZ) {
-        bestZ = sz;
-        bestIdx = i;
-      }
-    }
-
-    if (bestIdx === -1) return;
-
-    const hit = triangles[bestIdx];
-    const hx = hit.px, hy = hit.py, hz = hit.pz;
-    const blastRadius = 0.28 + rand() * 0.14;
-    const rSq = blastRadius * blastRadius;
-    let shatteredCount = 0;
-
-    for (let i = 0; i < triCount; i++) {
-      const tri = triangles[i];
-      if (tri.state !== 0) continue;
-      const dx = tri.px - hx;
-      const dy = tri.py - hy;
-      const dz = tri.pz - hz;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < rSq) {
-        const proximity = 1.0 - Math.sqrt(d2) / blastRadius;
-        if (rand() < 0.35 + proximity * 0.65) {
-          detachTriangle(tri, 0.9 + proximity * 1.35);
-          shatteredCount++;
-        }
-      }
-    }
-
-    if (shatteredCount > 0) {
-      SoundEngine.playShatter(ndcX * 0.75, shatteredCount);
-    }
-    gazeLoad = Math.min(10, gazeLoad + 2.0);
-  }
-
-  let pointerDown = false;
-  let prevX = 0, prevY = 0;
+  const activePointers = new Map();
+  let prevPinchDist = 0;
   let movedDist = 0;
 
   canvas.addEventListener('pointerdown', (e) => {
     SoundEngine.unlockFromGesture();
-    pointerDown = true;
-    prevX = e.clientX;
-    prevY = e.clientY;
-    movedDist = 0;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     canvas.setPointerCapture(e.pointerId);
+    gazeNdcX = (e.clientX / window.innerWidth) * 2 - 1;
+    gazeNdcY = 1 - (e.clientY / window.innerHeight) * 2;
+    movedDist = 0;
+    if (activePointers.size === 1) {
+      isHoldingGaze = true;
+    } else if (activePointers.size === 2) {
+      isHoldingGaze = false;
+      const pts = Array.from(activePointers.values());
+      prevPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    if (!pointerDown) {
-      gazeLoad = Math.min(10, gazeLoad + 0.03);
+    gazeNdcX = (e.clientX / window.innerWidth) * 2 - 1;
+    gazeNdcY = 1 - (e.clientY / window.innerHeight) * 2;
+
+    if (!activePointers.has(e.pointerId)) {
+      gazeLoad = Math.min(8, gazeLoad + 0.025);
       return;
     }
-    const dx = e.clientX - prevX;
-    const dy = e.clientY - prevY;
-    movedDist += Math.hypot(dx, dy);
-    prevX = e.clientX;
-    prevY = e.clientY;
+    const prev = activePointers.get(e.pointerId);
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    rotY += dx * 0.0068;
-    rotX = Math.max(-1.35, Math.min(1.35, rotX + dy * 0.0068));
-    velRotY = dx * 0.002;
-    velRotX = dy * 0.0014;
-    gazeLoad = Math.min(10, gazeLoad + 0.14);
-  });
-
-  canvas.addEventListener('pointerup', (e) => {
-    if (!pointerDown) return;
-    pointerDown = false;
-    if (movedDist < 7) {
-      shatterAtScreen(e.clientX, e.clientY);
+    if (activePointers.size === 1) {
+      movedDist += Math.hypot(dx, dy);
+      if (movedDist > 6) isHoldingGaze = false;
+      rotY += dx * 0.0065;
+      // 常に床面より上の視点に保つ（0.04〜1.22 rad）
+      rotX = Math.max(0.04, Math.min(1.22, rotX + dy * 0.0065));
+      velRotY = dx * 0.0018;
+      velRotX = dy * 0.0012;
+      gazeLoad = Math.min(8, gazeLoad + 0.12);
+    } else if (activePointers.size === 2) {
+      const pts = Array.from(activePointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (prevPinchDist > 0) {
+        userZoomOffset = Math.max(-2.1, Math.min(3.2, userZoomOffset - (dist - prevPinchDist) * 0.008));
+        resize();
+        gazeLoad = Math.min(8, gazeLoad + 0.25);
+      }
+      prevPinchDist = dist;
     }
   });
 
-  canvas.addEventListener('pointercancel', () => { pointerDown = false; });
+  function releasePointer(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) prevPinchDist = 0;
+    if (activePointers.size === 0) isHoldingGaze = false;
+  }
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
 
   canvas.addEventListener('wheel', (e) => {
     SoundEngine.unlockFromGesture();
-    userZoomOffset = Math.max(-1.8, Math.min(3.0, userZoomOffset + e.deltaY * 0.0022));
+    userZoomOffset = Math.max(-2.1, Math.min(3.2, userZoomOffset + e.deltaY * 0.0022));
     resize();
-    gazeLoad = Math.min(10, gazeLoad + 0.3);
+    gazeLoad = Math.min(8, gazeLoad + 0.3);
   }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
@@ -1289,7 +1605,36 @@
     }
   });
 
-  // 11. メインループ
+  function detachTriangle(tri, impulseScale) {
+    if (tri.state !== 0) return;
+    tri.state = 1;
+    intactCount--;
+    const outSpeed = (0.14 + rand() * 0.28) * impulseScale;
+    tri.vx = tri.nx * outSpeed + (rand() - 0.5) * 0.12 * impulseScale;
+    tri.vy = tri.ny * outSpeed + (0.04 + rand() * 0.12) * impulseScale;
+    tri.vz = tri.nz * outSpeed + (rand() - 0.5) * 0.12 * impulseScale;
+    tri.vrx = (rand() - 0.5) * 3.2 * impulseScale;
+    tri.vry = (rand() - 0.5) * 3.2 * impulseScale;
+    tri.vrz = (rand() - 0.5) * 3.2 * impulseScale;
+  }
+
+  function bindStoneVbo(vbo) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, STRIDE, 3 * 4);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, STRIDE, 6 * 4);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, STRIDE, 9 * 4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, STRIDE, 10 * 4);
+    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, STRIDE, 11 * 4);
+  }
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.cullFace(gl.BACK);
+  gl.clearColor(BG_R, BG_G, BG_B, 1.0);
+
+  // =========================================================================
+  // 9. メインループ
+  // =========================================================================
   function updateAndRender(nowTime) {
     requestAnimationFrame(updateAndRender);
     if (document.hidden) return;
@@ -1298,53 +1643,96 @@
     lastTime = nowTime;
     elapsedVisible += dt;
 
-    if (!pointerDown) {
+    if (activePointers.size === 0) {
       rotY += velRotY;
-      rotX = Math.max(-1.35, Math.min(1.35, rotX + velRotX));
-      velRotY += (0.0015 - velRotY) * 0.03;
+      rotX = Math.max(0.04, Math.min(1.22, rotX + velRotX));
+      const baseSpin = isDead ? 0.00045 : 0.0013;
+      velRotY += (baseSpin - velRotY) * 0.03;
       velRotX *= 0.92;
     }
 
-    mvMat = makeModelView(rotX, rotY, camDist);
+    const massRatio = intactCount / triCount;
+    const rubbleRatio = settledCount / triCount;
+    const desiredTargetY = FLOOR_Y + 0.26 + massRatio * 0.80;
+    targetY += (desiredTargetY - targetY) * 0.015;
 
-    if (!isDead && elapsedVisible > 2.4) {
-      const rate = 0.0040 + gazeLoad * 0.0012;
+    mvMat = makeModelView(rotX, rotY, camDist, targetY);
+    const mvp = multiplyMat4(projMat, mvMat);
+
+    const proximityBoost = Math.max(0, (4.8 - camDist) * 0.35);
+    const activeErosion = !isDead && elapsedVisible > 2.5;
+    if (activeErosion) {
+      const rate = 0.0030 + gazeLoad * 0.0009 + proximityBoost * 0.0022 + (isHoldingGaze ? 0.0025 : 0);
       decayProgress += dt * rate;
-      gazeLoad = Math.max(0, gazeLoad - dt * 1.1);
+      gazeLoad = Math.max(0, gazeLoad - dt * 1.0);
     }
 
-    let activeCount = 0;
-    let newlyDetachedCount = 0;
+    let intactPtr = 0;
+    let dynPtr = 0;
+    let fallingCount = 0;
+    let newlyDetached = 0;
     let detachedPanSum = 0;
-    const quantizeStrength = Math.max(0, Math.min(0.06, (decayProgress - 0.02) * 0.075));
-    const gridStep = quantizeStrength > 0.002 ? quantizeStrength : 0;
+    let creakTriggered = false;
+    let creakPan = 0;
 
-    let ptr = 0;
+    const quantizeStrength = Math.max(0, Math.min(0.042, (decayProgress - 0.03) * 0.05));
+    const gazeRadius = isHoldingGaze ? 0.24 : 0.34;
+    const gazeRadiusSq = gazeRadius * gazeRadius;
+
     for (let i = 0; i < triCount; i++) {
       const tri = triangles[i];
-
-      if (tri.state === 2) {
-        for (let k = 0; k < 24; k++) vertexData[ptr++] = 0;
-        continue;
-      }
-
-      activeCount++;
-
-      if (tri.state === 0 && elapsedVisible > 2.4 && decayProgress >= tri.order) {
-        detachTriangle(tri, 0.8);
-        newlyDetachedCount++;
-        detachedPanSum += worldToPan(tri.px, tri.py, tri.pz);
-      }
+      if (tri.state === 3) continue;
 
       if (tri.state === 0) {
-        const stress = Math.max(0, 1.0 - (tri.order - decayProgress) * 5.0);
-        const crackPush = stress * stress * 0.052;
+        if (activeErosion) {
+          const vnz = mvMat[2] * tri.nx + mvMat[6] * tri.ny + mvMat[10] * tri.nz;
+          if (vnz > 0.2) {
+            const frontWeight = vnz * (0.0014 + proximityBoost * 0.0032);
+            tri.erosion += dt * frontWeight;
+
+            const cx = mvp[0] * tri.ox + mvp[4] * tri.oy + mvp[8] * tri.oz + mvp[12];
+            const cy = mvp[1] * tri.ox + mvp[5] * tri.oy + mvp[9] * tri.oz + mvp[13];
+            const cw = mvp[3] * tri.ox + mvp[7] * tri.oy + mvp[11] * tri.oz + mvp[15];
+            if (cw > 0.01) {
+              const sx = cx / cw;
+              const sy = cy / cw;
+              const adx = (sx - gazeNdcX) * Math.min(viewAspect, 1.8);
+              const ady = sy - gazeNdcY;
+              const d2 = adx * adx + ady * ady;
+              if (d2 < gazeRadiusSq) {
+                const focus = 1.0 - Math.sqrt(d2) / gazeRadius;
+                const focusMul = isHoldingGaze ? 0.095 : (0.014 + proximityBoost * 0.025);
+                tri.erosion += dt * focus * focusMul;
+              }
+            }
+          }
+        }
+
+        const localProgress = decayProgress + tri.erosion;
+
+        if (activeErosion && localProgress >= tri.order) {
+          detachTriangle(tri, 0.85);
+          newlyDetached++;
+          detachedPanSum += worldToPan(tri.px, tri.py, tri.pz);
+          fallingCount++;
+          dynPtr = writePrismToBuffer(dynData, dynPtr, tri, 0.65);
+          continue;
+        }
+
+        const stress = Math.max(0, Math.min(1.0, 1.0 - (tri.order - localProgress) * 5.8));
+        if (stress > 0.62 && !tri.creaked && activeErosion) {
+          tri.creaked = true;
+          creakTriggered = true;
+          creakPan = worldToPan(tri.ox, tri.oy, tri.oz);
+        }
+
+        const crackPush = stress * stress * 0.048;
         let px = tri.ox + tri.nx * crackPush;
         let py = tri.oy + tri.ny * crackPush;
         let pz = tri.oz + tri.nz * crackPush;
 
-        if (gridStep > 0 && stress > 0.02) {
-          const q = gridStep * (0.25 + stress * 0.85);
+        if (quantizeStrength > 0.002 && stress > 0.08) {
+          const q = quantizeStrength * (0.25 + stress * 0.85);
           px = Math.round(px / q) * q;
           py = Math.round(py / q) * q;
           pz = Math.round(pz / q) * q;
@@ -1353,27 +1741,31 @@
         tri.py = py;
         tri.pz = pz;
 
-        const lv = tri.lv;
-        const vn = tri.vn;
-        const ao = tri.ao;
-        const microScale = 1.0 - stress * 0.08;
-        const fade = stress * 0.08;
-
-        for (let v = 0; v < 3; v++) {
-          const vi = v * 3;
-          vertexData[ptr++] = px + lv[vi] * microScale;
-          vertexData[ptr++] = py + lv[vi + 1] * microScale;
-          vertexData[ptr++] = pz + lv[vi + 2] * microScale;
-          vertexData[ptr++] = vn[vi];
-          vertexData[ptr++] = vn[vi + 1];
-          vertexData[ptr++] = vn[vi + 2];
-          vertexData[ptr++] = fade;
-          vertexData[ptr++] = ao[v];
+        if (stress > 0.36) {
+          dynPtr = writePrismToBuffer(dynData, dynPtr, tri, stress);
+        } else {
+          const lv = tri.lv, vn = tri.vn, ov = tri.ov, ao = tri.ao;
+          for (let v = 0; v < 3; v++) {
+            const vi = v * 3;
+            intactData[intactPtr++] = px + lv[vi];
+            intactData[intactPtr++] = py + lv[vi + 1];
+            intactData[intactPtr++] = pz + lv[vi + 2];
+            intactData[intactPtr++] = vn[vi];
+            intactData[intactPtr++] = vn[vi + 1];
+            intactData[intactPtr++] = vn[vi + 2];
+            intactData[intactPtr++] = ov[vi];
+            intactData[intactPtr++] = ov[vi + 1];
+            intactData[intactPtr++] = ov[vi + 2];
+            intactData[intactPtr++] = ao[v];
+            intactData[intactPtr++] = stress;
+            intactData[intactPtr++] = 0.0;
+          }
         }
-      } else {
-        tri.vy -= 0.70 * dt;
-        tri.vx *= (1.0 - 0.35 * dt);
-        tri.vz *= (1.0 - 0.35 * dt);
+      } else if (tri.state === 1) {
+        fallingCount++;
+        tri.vy -= 4.2 * dt;
+        tri.vx *= (1.0 - 0.18 * dt);
+        tri.vz *= (1.0 - 0.18 * dt);
 
         tri.px += tri.vx * dt;
         tri.py += tri.vy * dt;
@@ -1383,55 +1775,92 @@
         tri.ry += tri.vry * dt;
         tri.rz += tri.vrz * dt;
 
-        tri.life -= dt * 0.35;
-        if (tri.life <= 0) {
-          tri.state = 2;
-          for (let k = 0; k < 24; k++) vertexData[ptr++] = 0;
-          continue;
+        // 回転時の最下端頂点を基準に床・瓦礫へ衝突判定
+        const lowestOff = getShardLowestY(tri);
+        const groundY = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.002;
+        if (tri.py <= groundY) {
+          tri.py = groundY;
+          const impactSpeed = Math.abs(tri.vy);
+          const pan = worldToPan(tri.px, tri.py, tri.pz);
+
+          if (impactSpeed > 0.32 && tri.bounces < 3) {
+            SoundEngine.playBounce(pan, impactSpeed, tri.bounces);
+            tri.vy = impactSpeed * (0.20 + rand() * 0.14);
+            tri.vx = tri.vx * 0.58 + (rand() - 0.5) * 0.24;
+            tri.vz = tri.vz * 0.58 + (rand() - 0.5) * 0.24;
+            tri.vrx *= 0.6;
+            tri.vry *= 0.6;
+            tri.vrz *= 0.6;
+            tri.bounces++;
+          } else {
+            if (impactSpeed > 0.12) {
+              SoundEngine.playBounce(pan, impactSpeed, tri.bounces);
+            }
+            settleShardPermanently(tri);
+            continue;
+          }
         }
 
-        const scale = Math.max(0.01, Math.pow(tri.life, 0.78));
-        const fade = Math.pow(1.0 - tri.life, 1.3);
-        const rn = rotateVec3(tri.nx, tri.ny, tri.nz, tri.rx, tri.ry, tri.rz);
-        const lv = tri.lv;
-        const ao = tri.ao;
-
-        for (let v = 0; v < 3; v++) {
-          const vi = v * 3;
-          const rv = rotateVec3(lv[vi] * scale, lv[vi + 1] * scale, lv[vi + 2] * scale, tri.rx, tri.ry, tri.rz);
-          vertexData[ptr++] = tri.px + rv[0];
-          vertexData[ptr++] = tri.py + rv[1];
-          vertexData[ptr++] = tri.pz + rv[2];
-          vertexData[ptr++] = rn[0];
-          vertexData[ptr++] = rn[1];
-          vertexData[ptr++] = rn[2];
-          vertexData[ptr++] = fade;
-          vertexData[ptr++] = ao[v];
-        }
+        dynPtr = writePrismToBuffer(dynData, dynPtr, tri, 0.25);
       }
     }
 
-    // このフレームで自然剥離した破片があれば音響をトリガー
-    if (newlyDetachedCount > 0) {
-      const avgPan = detachedPanSum / newlyDetachedCount;
-      const intensity = Math.min(1.0, 0.25 + newlyDetachedCount * 0.14);
-      SoundEngine.playCrumble(avgPan, intensity);
+    if (creakTriggered) {
+      SoundEngine.playCreak(creakPan, 0.55);
     }
-
-    if (activeCount === 0) {
+    if (newlyDetached > 0) {
+      SoundEngine.playDetach(detachedPanSum / newlyDetached, Math.min(1.0, 0.25 + newlyDetached * 0.15));
+    }
+    if (intactCount === 0 && fallingCount === 0) {
       isDead = true;
     }
 
-    gl.clearColor(BG_R, BG_G, BG_B, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    if (!isDead) {
-      gl.uniformMatrix4fv(uMv, false, mvMat);
-      gl.uniformMatrix4fv(uProj, false, projMat);
+    // 1) 展示室の床と接地影（背面カリング有効で裏面遮蔽を防止）
+    gl.useProgram(floorProg);
+    gl.enable(gl.CULL_FACE);
+    gl.uniformMatrix4fv(fUniforms.mv, false, mvMat);
+    gl.uniformMatrix4fv(fUniforms.proj, false, projMat);
+    gl.uniform1f(fUniforms.massRatio, massRatio);
+    gl.uniform1f(fUniforms.rubbleRatio, rubbleRatio);
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertexData);
-      gl.drawArrays(gl.TRIANGLES, 0, triCount * 3);
+    gl.enableVertexAttribArray(0);
+    gl.disableVertexAttribArray(1);
+    gl.disableVertexAttribArray(2);
+    gl.disableVertexAttribArray(3);
+    gl.disableVertexAttribArray(4);
+    gl.disableVertexAttribArray(5);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, floorVbo);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // 2) 石彫本体・崩落石片・堆積瓦礫
+    gl.useProgram(stoneProg);
+    gl.uniformMatrix4fv(sUniforms.mv, false, mvMat);
+    gl.uniformMatrix4fv(sUniforms.proj, false, projMat);
+
+    for (let a = 0; a < 6; a++) gl.enableVertexAttribArray(a);
+
+    if (intactPtr > 0) {
+      gl.disable(gl.CULL_FACE);
+      bindStoneVbo(intactVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, intactData.subarray(0, intactPtr));
+      gl.drawArrays(gl.TRIANGLES, 0, intactPtr / FLOATS_PER_VERT);
+    }
+
+    if (dynPtr > 0) {
+      gl.enable(gl.CULL_FACE);
+      bindStoneVbo(dynVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, dynData.subarray(0, dynPtr));
+      gl.drawArrays(gl.TRIANGLES, 0, dynPtr / FLOATS_PER_VERT);
+    }
+
+    if (settledCount > 0) {
+      gl.enable(gl.CULL_FACE);
+      bindStoneVbo(settledVbo);
+      gl.drawArrays(gl.TRIANGLES, 0, settledCount * PRISM_VERTS);
     }
   }
 
