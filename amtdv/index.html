@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>—</title>
+<title>A Monument That Dies on View</title>
 <style>
   *, *::before, *::after {
     box-sizing: border-box;
@@ -13,7 +13,7 @@
   html, body {
     width: 100%;
     height: 100%;
-    background-color: #eae9e4;
+    background-color: #f2f0ea;
     overflow: hidden;
     -webkit-user-select: none;
     user-select: none;
@@ -32,8 +32,8 @@
     position: fixed;
     bottom: 18px;
     font: 10px/1.4 "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-    color: rgba(28, 28, 26, 0.44);
-    letter-spacing: 0.05em;
+    color: rgba(24, 24, 22, 0.46);
+    letter-spacing: 0.06em;
   }
   #stamp {
     left: 22px;
@@ -48,7 +48,7 @@
     transition: color 0.2s ease;
   }
   #audio-toggle:hover {
-    color: rgba(28, 28, 26, 0.85);
+    color: rgba(24, 24, 22, 0.9);
   }
 </style>
 </head>
@@ -69,36 +69,68 @@
     return;
   }
 
-  const BG_R = 234 / 255, BG_G = 233 / 255, BG_B = 228 / 255;
+  const BG_R = 242 / 255, BG_G = 240 / 255, BG_B = 234 / 255;
   const FLOOR_Y = -1.24;
-  const MAX_VISITS = 12;
-  const KEY_VISITS = '__m3d_v2_1_visits__';
-  const KEY_LAST_ARCH = '__m3d_v2_1_last_arch__';
+  const COALESCE_DURATION = 1.45;
+  const STILL_DURATION = 2.8;
+  const STORAGE_KEY = '__amtdv_record_v5__';
 
-  // 1. 反復閲覧回数と前回アーキタイプの読み取り
-  let visits = 0;
-  let lastArch = -1;
-  try {
-    const rawV = localStorage.getItem(KEY_VISITS);
-    visits = rawV ? parseInt(rawV, 10) : 0;
-    if (Number.isNaN(visits) || visits < 0) visits = 0;
-    localStorage.setItem(KEY_VISITS, String(visits + 1));
+  // Spatial erosion grid (12 x 16 x 12 = 2,304 cells)
+  const GX = 12, GY = 16, GZ = 12;
+  const GRID_TOTAL = GX * GY * GZ;
+  const BOUND_XZ = 1.50;
+  const BOUND_Y_MIN = FLOOR_Y - 0.06;
+  const BOUND_Y_MAX = FLOOR_Y + 2.82;
 
-    const rawA = localStorage.getItem(KEY_LAST_ARCH);
-    lastArch = rawA !== null ? parseInt(rawA, 10) : -1;
-  } catch (_) {
-    visits = 0;
-    lastArch = -1;
+  function encodeUint8(arr) {
+    let bin = '';
+    for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+    return btoa(bin);
+  }
+  function decodeUint8(str, expectedLen) {
+    const bin = atob(str);
+    const out = new Uint8Array(expectedLen);
+    const len = Math.min(bin.length, expectedLen);
+    for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
   }
 
-  const isTerminalVisit = visits >= MAX_VISITS - 1;
-  const wear = isTerminalVisit ? 1.0 : Math.pow(visits / (MAX_VISITS - 1), 1.18) * 0.86;
+  // -------------------------------------------------------------------------
+  // 1. Local instance persistence
+  // -------------------------------------------------------------------------
+  let saved = null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.v === 5 && typeof parsed.seed === 'number' && typeof parsed.grid === 'string') {
+        saved = parsed;
+      }
+    }
+  } catch (_) {
+    saved = null;
+  }
 
-  // 2. この瞬間固有のシード値生成（Mulberry32）
-  const now = Date.now();
-  const perf = Math.floor((performance.now() || 0) * 10000);
-  let seed = (now ^ (perf * 2654435761) ^ (visits * 2246822519)) >>> 0;
-  const seedHex = seed.toString(16).toUpperCase().padStart(8, '0');
+  const createdAt = saved ? saved.createdAt : Date.now();
+  let diedAt = saved && typeof saved.diedAt === 'number' ? saved.diedAt : null;
+  const initialSeed = saved
+    ? (saved.seed >>> 0)
+    : ((createdAt ^ (Math.floor((performance.now() || 0) * 10000) * 2654435761) ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+  const visits = saved ? (saved.visits || 0) + 1 : 1;
+
+  const cellErosion = new Float32Array(GRID_TOTAL);
+  const cellErosionTmp = new Float32Array(GRID_TOTAL);
+  if (saved && saved.grid) {
+    try {
+      const bytes = decodeUint8(saved.grid, GRID_TOTAL);
+      for (let i = 0; i < GRID_TOTAL; i++) {
+        cellErosion[i] = (bytes[i] / 255) * 1.35;
+      }
+    } catch (_) {}
+  }
+
+  let seed = initialSeed;
+  const seedHex = initialSeed.toString(16).toUpperCase().padStart(8, '0');
 
   function rand() {
     seed |= 0;
@@ -109,27 +141,28 @@
   }
   function range(a, b) { return a + (b - a) * rand(); }
 
-  // 前回と異なる彫刻系統を選択（全6種）
-  const ARCH_CODES = ['CL', 'VD', 'TT', 'ZG', 'TW', 'AR'];
-  let arch = Math.floor(rand() * ARCH_CODES.length);
-  if (arch === lastArch) {
-    arch = (arch + 1 + Math.floor(rand() * (ARCH_CODES.length - 1))) % ARCH_CODES.length;
+  const arch = Math.floor(rand() * 6);
+
+  const saveByteBuf = new Uint8Array(GRID_TOTAL);
+  function persistState() {
+    try {
+      for (let i = 0; i < GRID_TOTAL; i++) {
+        saveByteBuf[i] = Math.max(0, Math.min(255, Math.round((cellErosion[i] / 1.35) * 255)));
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        v: 5,
+        seed: initialSeed,
+        createdAt,
+        diedAt,
+        visits,
+        grid: encodeUint8(saveByteBuf)
+      }));
+    } catch (_) {}
   }
-  try { localStorage.setItem(KEY_LAST_ARCH, String(arch)); } catch (_) {}
 
-  // 石材マテリアル（0: 石膏・ライムストーン, 1: コンクリート・安山岩, 2: 玄武岩・黒鉛）
-  const matType = Math.floor(rand() * 3);
-  const MAT_CODES = ['L', 'C', 'B'];
-  const visitLabel = String(Math.min(visits + 1, MAX_VISITS)).padStart(2, '0');
-  stampEl.textContent = `${now} / V2 ${ARCH_CODES[arch]}${MAT_CODES[matType]}-${seedHex} [${visitLabel}/${MAX_VISITS}]`;
-
-  if (isTerminalVisit) {
-    audioBtn.style.display = 'none';
-  }
-
-  // =========================================================================
-  // 3. プロシージャル音響エンジン（軋み・剥離・着地バウンド・展示室残響）
-  // =========================================================================
+  // -------------------------------------------------------------------------
+  // 2. Dry acoustic synthesis (band-limited noise only)
+  // -------------------------------------------------------------------------
   const SoundEngine = (() => {
     let ctx = null;
     let masterGain = null;
@@ -138,16 +171,7 @@
     let noiseBuffer = null;
     let enabled = false;
     let userMuted = false;
-    let lastCreakAt = 0;
-    let lastDetachAt = 0;
-    let lastBounceAt = 0;
-
-    const profiles = [
-      { creakFreq: [2400, 4400], crackFreq: [950, 2100], gritFreq: [1900, 4800], gritQ: 2.2, tapFreq: [680, 1450], tapQ: 6.5, decayMul: 0.85 },
-      { creakFreq: [1500, 3100], crackFreq: [520, 1380], gritFreq: [1100, 3200], gritQ: 1.8, tapFreq: [440, 1080], tapQ: 5.5, decayMul: 1.05 },
-      { creakFreq: [2900, 5600], crackFreq: [1350, 3300], gritFreq: [2200, 5800], gritQ: 3.2, tapFreq: [920, 2350], tapQ: 11.0, decayMul: 1.15 }
-    ];
-    const prof = profiles[matType];
+    let lastAt = 0;
 
     function updateLabel() {
       audioBtn.textContent = enabled ? 'SOUND: ON' : 'SOUND: OFF';
@@ -155,73 +179,69 @@
 
     function createNoiseBuffer(audioCtx) {
       const sr = audioCtx.sampleRate;
-      const len = Math.floor(sr * 1.6);
+      const len = Math.floor(sr * 2.0);
       const buf = audioCtx.createBuffer(1, len, sr);
       const data = buf.getChannelData(0);
       let b0 = 0, b1 = 0, b2 = 0;
       for (let i = 0; i < len; i++) {
         const w = Math.random() * 2 - 1;
-        b0 = 0.997 * b0 + w * 0.029;
-        b1 = 0.985 * b1 + w * 0.032;
-        b2 = 0.950 * b2 + w * 0.048;
-        data[i] = (b0 + b1 + b2 + w * 0.45) * 0.65;
+        b0 = 0.996 * b0 + w * 0.03;
+        b1 = 0.980 * b1 + w * 0.04;
+        b2 = 0.920 * b2 + w * 0.06;
+        data[i] = (b0 + b1 + b2) * 0.55;
       }
       return buf;
     }
 
-    function createGalleryReverbIR(audioCtx) {
+    function createRoomIR(audioCtx) {
       const sr = audioCtx.sampleRate;
-      const duration = 2.25;
-      const len = Math.floor(sr * duration);
+      const len = Math.floor(sr * 1.15);
       const ir = audioCtx.createBuffer(2, len, sr);
       for (let ch = 0; ch < 2; ch++) {
         const d = ir.getChannelData(ch);
         let lp = 0;
         for (let i = 0; i < len; i++) {
           const t = i / len;
-          const env = Math.pow(1.0 - t, 3.3);
-          const w = (Math.random() * 2 - 1) * env;
-          lp = lp * 0.74 + w * 0.26;
-          d[i] = lp * 0.56;
+          const env = Math.pow(1.0 - t, 4.4);
+          lp = lp * 0.72 + (Math.random() * 2 - 1) * env * 0.28;
+          d[i] = lp * 0.34;
         }
       }
       return ir;
     }
 
     function init() {
-      if (ctx || isTerminalVisit) return;
+      if (ctx) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
 
       ctx = new AudioCtx();
 
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -16;
-      comp.knee.value = 18;
-      comp.ratio.value = 6;
-      comp.attack.value = 0.003;
-      comp.release.value = 0.16;
+      comp.threshold.value = -20;
+      comp.knee.value = 16;
+      comp.ratio.value = 4;
 
       masterGain = ctx.createGain();
-      masterGain.gain.value = 0.68;
+      masterGain.gain.value = 0.56;
 
       dryBus = ctx.createGain();
-      dryBus.gain.value = 0.78;
+      dryBus.gain.value = 0.84;
 
       wetBus = ctx.createGain();
-      wetBus.gain.value = 0.36;
+      wetBus.gain.value = 0.22;
 
       const convolver = ctx.createConvolver();
-      convolver.buffer = createGalleryReverbIR(ctx);
+      convolver.buffer = createRoomIR(ctx);
 
-      const wetHp = ctx.createBiquadFilter();
-      wetHp.type = 'highpass';
-      wetHp.frequency.value = 170;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 280;
 
       dryBus.connect(comp);
       wetBus.connect(convolver);
-      convolver.connect(wetHp);
-      wetHp.connect(comp);
+      convolver.connect(hp);
+      hp.connect(comp);
       comp.connect(masterGain);
       masterGain.connect(ctx.destination);
 
@@ -229,7 +249,7 @@
     }
 
     function unlockFromGesture() {
-      if (userMuted || isTerminalVisit) return;
+      if (userMuted || isDead) return;
       init();
       if (!ctx) return;
       if (ctx.state === 'suspended') {
@@ -244,7 +264,7 @@
     }
 
     function toggle() {
-      if (isTerminalVisit) return;
+      if (isDead) return;
       init();
       if (!ctx) return;
       if (enabled) {
@@ -256,7 +276,7 @@
         userMuted = false;
         ctx.resume().then(() => {
           enabled = true;
-          masterGain.gain.setTargetAtTime(0.68, ctx.currentTime, 0.04);
+          masterGain.gain.setTargetAtTime(0.56, ctx.currentTime, 0.04);
           updateLabel();
         }).catch(() => {});
       }
@@ -271,147 +291,52 @@
       }
     }
 
-    function connectPan(node, panVal) {
-      const p = Math.max(-0.85, Math.min(0.85, panVal || 0));
+    function playErosion(pan, count, heightNorm, intactRatio) {
+      if (!enabled || !ctx || ctx.state !== 'running') return;
+      const nowMs = performance.now();
+      const minGap = intactRatio < 0.06 ? 210 : 135;
+      if (nowMs - lastAt < minGap) return;
+      lastAt = nowMs;
+
+      const t = ctx.currentTime;
+      const intensity = Math.min(1.0, Math.sqrt(count) / 10.0);
+      const fragScale = intactRatio < 0.06 ? (0.45 + (intactRatio / 0.06) * 0.55) : 1.0;
+      const amp = Math.min(0.11, (0.011 + intensity * 0.064) * fragScale);
+
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuffer;
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      const thinBoost = intactRatio < 0.06 ? 480 : 0;
+      bp.frequency.setValueAtTime(500 + heightNorm * 1150 + thinBoost + Math.random() * 220, t);
+      bp.Q.value = (intactRatio < 0.06 ? 3.2 : 1.9) + Math.random() * 1.0;
+
+      const g = ctx.createGain();
+      const dur = 0.085 + intensity * 0.165;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp, t + 0.016);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      src.connect(bp);
+      bp.connect(g);
+
+      const p = Math.max(-0.8, Math.min(0.8, pan || 0));
       if (typeof ctx.createStereoPanner === 'function') {
         const panner = ctx.createStereoPanner();
         panner.pan.value = p;
-        node.connect(panner);
+        g.connect(panner);
         panner.connect(dryBus);
         panner.connect(wetBus);
       } else {
-        node.connect(dryBus);
-        node.connect(wetBus);
-      }
-    }
-
-    function playCreak(pan, intensity) {
-      if (!enabled || !ctx || ctx.state !== 'running') return;
-      const nowMs = performance.now();
-      if (nowMs - lastCreakAt < 145) return;
-      lastCreakAt = nowMs;
-
-      const t = ctx.currentTime;
-      const amp = Math.min(0.085, (0.018 + intensity * 0.045) * (0.7 + Math.random() * 0.5));
-
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const f0 = prof.creakFreq[0] + Math.random() * (prof.creakFreq[1] - prof.creakFreq[0]);
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(f0, t);
-      osc.frequency.exponentialRampToValueAtTime(f0 * (0.55 + Math.random() * 0.25), t + 0.014);
-
-      gain.gain.setValueAtTime(0.0001, t);
-      gain.gain.linearRampToValueAtTime(amp, t + 0.0012);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.016);
-
-      osc.connect(gain);
-      connectPan(gain, pan);
-      osc.start(t);
-      osc.stop(t + 0.025);
-    }
-
-    function playDetach(pan, intensity) {
-      if (!enabled || !ctx || ctx.state !== 'running') return;
-      const nowMs = performance.now();
-      if (nowMs - lastDetachAt < 65) return;
-      lastDetachAt = nowMs;
-
-      const t = ctx.currentTime;
-      const amp = Math.min(0.24, (0.04 + intensity * 0.09) * (0.75 + Math.random() * 0.5));
-
-      const osc = ctx.createOscillator();
-      const oscGain = ctx.createGain();
-      const f0 = prof.crackFreq[0] + Math.random() * (prof.crackFreq[1] - prof.crackFreq[0]);
-      osc.type = matType === 2 ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(f0, t);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(85, f0 * 0.28), t + 0.022 * prof.decayMul);
-
-      oscGain.gain.setValueAtTime(0.0001, t);
-      oscGain.gain.linearRampToValueAtTime(amp * 0.5, t + 0.0016);
-      oscGain.gain.exponentialRampToValueAtTime(0.0001, t + (0.025 + Math.random() * 0.025) * prof.decayMul);
-
-      osc.connect(oscGain);
-      connectPan(oscGain, pan);
-      osc.start(t);
-      osc.stop(t + 0.07);
-
-      const src = ctx.createBufferSource();
-      src.buffer = noiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(
-        prof.gritFreq[0] + Math.random() * (prof.gritFreq[1] - prof.gritFreq[0]),
-        t
-      );
-      bp.Q.value = prof.gritQ * (0.85 + Math.random() * 0.4);
-
-      const nGain = ctx.createGain();
-      const dur = (0.042 + Math.random() * 0.085) * prof.decayMul;
-      nGain.gain.setValueAtTime(0.0001, t);
-      nGain.gain.linearRampToValueAtTime(amp * 0.85, t + 0.004);
-      nGain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-
-      src.connect(bp);
-      bp.connect(nGain);
-      connectPan(nGain, pan);
-      src.start(t, Math.random() * 1.1, dur + 0.02);
-    }
-
-    function playBounce(pan, speed, bounceIdx) {
-      if (!enabled || !ctx || ctx.state !== 'running') return;
-      const nowMs = performance.now();
-      if (nowMs - lastBounceAt < 38) return;
-      lastBounceAt = nowMs;
-
-      const t = ctx.currentTime;
-      const vel = Math.min(1.0, Math.max(0.08, speed * 0.45));
-      const atten = Math.pow(0.58, bounceIdx);
-      const amp = Math.min(0.24, vel * atten * 0.22 * (0.8 + Math.random() * 0.4));
-      if (amp < 0.008) return;
-
-      const fBase = prof.tapFreq[0] + Math.random() * (prof.tapFreq[1] - prof.tapFreq[0]);
-      const ratios = matType === 2 ? [1.0, 2.38] : [1.0, 1.87];
-      for (let k = 0; k < 2; k++) {
-        const osc = ctx.createOscillator();
-        const g = ctx.createGain();
-        osc.type = 'sine';
-        const f = fBase * ratios[k] * (1.0 + bounceIdx * 0.06);
-        osc.frequency.setValueAtTime(f, t);
-        osc.frequency.exponentialRampToValueAtTime(f * 0.86, t + 0.018 * prof.decayMul);
-
-        const partAmp = amp * (k === 0 ? 0.65 : 0.32);
-        const dur = (k === 0 ? 0.026 : 0.014) * prof.decayMul;
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.linearRampToValueAtTime(partAmp, t + 0.001);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-
-        osc.connect(g);
-        connectPan(g, pan);
-        osc.start(t);
-        osc.stop(t + dur + 0.01);
+        g.connect(dryBus);
+        g.connect(wetBus);
       }
 
-      const src = ctx.createBufferSource();
-      src.buffer = noiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(fBase * 1.45, t);
-      bp.Q.value = prof.tapQ * 0.35;
-
-      const ng = ctx.createGain();
-      const ndur = 0.018 + vel * 0.025;
-      ng.gain.setValueAtTime(0.0001, t);
-      ng.gain.linearRampToValueAtTime(amp * 0.7, t + 0.0012);
-      ng.gain.exponentialRampToValueAtTime(0.0001, t + ndur);
-
-      src.connect(bp);
-      bp.connect(ng);
-      connectPan(ng, pan);
-      src.start(t, Math.random() * 1.2, ndur + 0.01);
+      src.start(t, Math.random() * 1.2, dur + 0.03);
     }
 
-    return { unlockFromGesture, toggle, setPaused, playCreak, playDetach, playBounce };
+    return { unlockFromGesture, toggle, setPaused, playErosion };
   })();
 
   audioBtn.addEventListener('click', (e) => {
@@ -419,145 +344,9 @@
     SoundEngine.toggle();
   });
 
-  // =========================================================================
-  // 4. シェーダー群（3Dプロシージャル石肌シェーダー ＋ 展示室床＆接地影シェーダー）
-  // =========================================================================
-  const stoneVS = `
-    attribute vec3 a_pos;
-    attribute vec3 a_norm;
-    attribute vec3 a_origPos;
-    attribute float a_ao;
-    attribute float a_crack;
-    attribute float a_faceType;
-
-    uniform mat4 u_mv;
-    uniform mat4 u_proj;
-
-    varying vec3 v_norm;
-    varying vec3 v_pos;
-    varying vec3 v_origPos;
-    varying vec3 v_worldPos;
-    varying float v_ao;
-    varying float v_crack;
-    varying float v_faceType;
-
-    void main() {
-      vec4 mvPos = u_mv * vec4(a_pos, 1.0);
-      v_pos = mvPos.xyz;
-      v_worldPos = a_pos;
-      v_norm = mat3(u_mv) * a_norm;
-      v_origPos = a_origPos;
-      v_ao = a_ao;
-      v_crack = a_crack;
-      v_faceType = a_faceType;
-      gl_Position = u_proj * mvPos;
-    }
-  `;
-
-  const stoneFS = `
-    #ifdef GL_FRAGMENT_PRECISION_HIGH
-      precision highp float;
-    #else
-      precision mediump float;
-    #endif
-
-    varying vec3 v_norm;
-    varying vec3 v_pos;
-    varying vec3 v_origPos;
-    varying vec3 v_worldPos;
-    varying float v_ao;
-    varying float v_crack;
-    varying float v_faceType;
-
-    uniform vec3 u_bg;
-    uniform vec3 u_colDark;
-    uniform vec3 u_colMid;
-    uniform vec3 u_colLight;
-    uniform float u_specAmt;
-    uniform float u_grainScale;
-    uniform float u_grainAmp;
-    uniform float u_floorY;
-
-    float hash3(vec3 p) {
-      p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-      p += dot(p, p.yxz + 33.33);
-      return fract((p.x + p.y) * p.z);
-    }
-
-    float vnoise(vec3 p) {
-      vec3 i = floor(p);
-      vec3 f = fract(p);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(
-        mix(
-          mix(hash3(i + vec3(0.0, 0.0, 0.0)), hash3(i + vec3(1.0, 0.0, 0.0)), f.x),
-          mix(hash3(i + vec3(0.0, 1.0, 0.0)), hash3(i + vec3(1.0, 1.0, 0.0)), f.x),
-          f.y
-        ),
-        mix(
-          mix(hash3(i + vec3(0.0, 0.0, 1.0)), hash3(i + vec3(1.0, 0.0, 1.0)), f.x),
-          mix(hash3(i + vec3(0.0, 1.0, 1.0)), hash3(i + vec3(1.0, 1.0, 1.0)), f.x),
-          f.y
-        ),
-        f.z
-      );
-    }
-
-    void main() {
-      vec3 n = normalize(v_norm);
-      bool front = gl_FrontFacing;
-      if (!front) n = -n;
-
-      vec3 viewDir = normalize(-v_pos);
-
-      float n1 = vnoise(v_origPos * u_grainScale);
-      float n2 = vnoise(v_origPos * (u_grainScale * 2.7) + vec3(11.3, 4.7, 8.1));
-      float grain = (n1 * 0.62 + n2 * 0.38) - 0.5;
-      float pore = smoothstep(0.76, 0.94, n2);
-
-      vec3 lKey  = normalize(vec3(0.46, 0.85, 0.52));
-      vec3 lFill = normalize(vec3(-0.76, -0.14, 0.44));
-      vec3 lRim  = normalize(vec3(0.10, -0.65, -0.75));
-
-      float diffKey  = max(dot(n, lKey), 0.0);
-      float diffFill = max(dot(n, lFill), 0.0);
-      float diffRim  = max(dot(n, lRim), 0.0);
-
-      vec3 hKey = normalize(lKey + viewDir);
-      float spec = pow(max(dot(n, hKey), 0.0), 20.0) * u_specAmt * (1.0 - pore * 0.6);
-      float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
-      float hemi = n.y * 0.5 + 0.5;
-
-      float floorProx = smoothstep(0.0, 0.28, v_worldPos.y - u_floorY);
-      float floorBounce = mix(0.84, 1.0, floorProx);
-
-      vec3 col;
-      if (!front) {
-        vec3 inner = u_colDark * 0.38;
-        float shade = 0.35 + diffKey * 0.4 + diffFill * 0.2;
-        col = inner * shade;
-      } else {
-        float ao = mix(0.28, 1.0, clamp(v_ao, 0.0, 1.0)) * floorBounce;
-        float lit = (0.11 + hemi * 0.16 + diffKey * 0.72 + diffFill * 0.22 + diffRim * 0.10) * ao;
-        lit = clamp(lit + grain * u_grainAmp - pore * (u_grainAmp * 0.48), 0.0, 1.0);
-        lit *= (1.0 - v_crack * 0.26);
-
-        col = mix(u_colDark, u_colMid, smoothstep(0.06, 0.55, lit));
-        col = mix(col, u_colLight, smoothstep(0.52, 0.98, lit));
-        col += vec3((spec + fresnel * 0.08) * ao);
-
-        if (v_faceType > 0.5) {
-          col *= (0.74 + grain * 0.14);
-        }
-      }
-
-      float distFog = smoothstep(8.0, 17.0, length(v_pos));
-      col = mix(col, u_bg, distFog * 0.50);
-
-      gl_FragColor = vec4(col, 1.0);
-    }
-  `;
-
+  // -------------------------------------------------------------------------
+  // 3. Shaders (ground shadow / mesh occluder / coordinate point cloud)
+  // -------------------------------------------------------------------------
   const floorVS = `
     attribute vec3 a_pos;
     uniform mat4 u_mv;
@@ -578,37 +367,180 @@
 
     varying vec3 v_worldPos;
     uniform vec3 u_bg;
-    uniform float u_massRatio;
-    uniform float u_rubbleRatio;
+    uniform float u_intactRatio;
+    uniform float u_coalesce;
     uniform float u_footRx;
     uniform float u_footRz;
 
-    float hash2(vec2 p) {
-      p = fract(p * vec2(123.34, 456.21));
-      p += dot(p, p + 45.32);
-      return fract(p.x * p.y);
-    }
-
     void main() {
       vec2 xz = v_worldPos.xz;
-      float r = length(xz);
-
-      float horizon = smoothstep(2.4, 8.8, r);
-      vec3 floorCol = mix(u_bg * 0.962, u_bg, horizon);
-
       vec2 footD = vec2(xz.x / max(0.35, u_footRx), xz.y / max(0.35, u_footRz));
-      float coreShadow = exp(-dot(footD, footD) * 1.45) * (0.21 * u_massRatio);
+      float coreShadow = exp(-dot(footD, footD) * 1.55) * (0.125 * u_intactRatio * u_coalesce + 0.026);
 
-      vec2 castOff = xz - vec2(-0.36, -0.32);
-      float castShadow = exp(-dot(castOff, castOff) * 0.95) * (0.09 * u_massRatio);
+      vec2 castOff = xz - vec2(-0.34, -0.28);
+      float castShadow = exp(-dot(castOff, castOff) * 0.95) * (0.048 * u_intactRatio * u_coalesce);
 
-      float rubbleShadow = exp(-dot(xz, xz) * 0.58) * (0.11 * u_rubbleRatio);
+      float total = clamp(coreShadow + castShadow, 0.0, 0.20);
+      gl_FragColor = vec4(u_bg * (1.0 - total), 1.0);
+    }
+  `;
 
-      float dust = (hash2(floor(xz * 48.0)) - 0.5) * 0.012 * exp(-r * 0.7) * (0.3 + u_rubbleRatio * 0.7);
-      float totalShadow = clamp(coreShadow + castShadow + rubbleShadow, 0.0, 0.35);
+  const occVS = `
+    attribute vec3 a_pos;
+    attribute vec3 a_norm;
+    attribute float a_alive;
+    uniform mat4 u_mv;
+    uniform mat4 u_proj;
+    void main() {
+      if (a_alive < 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      vec3 p = a_pos - a_norm * 0.016;
+      gl_Position = u_proj * (u_mv * vec4(p, 1.0));
+    }
+  `;
 
-      vec3 col = floorCol * (1.0 - totalShadow) + vec3(dust);
-      gl_FragColor = vec4(col, 1.0);
+  const occFS = `
+    precision mediump float;
+    uniform vec3 u_bg;
+    void main() {
+      gl_FragColor = vec4(u_bg, 1.0);
+    }
+  `;
+
+  const ptVS = `
+    attribute vec3 a_pos;
+    attribute vec3 a_norm;
+    attribute vec3 a_meta;    // x: ao, y: curvature, z: phase
+    attribute vec3 a_vibAxis; // single linear axis
+    attribute float a_state;  // <= 0: intact (-stress..0), > 0: dissolving (0..1)
+
+    uniform mat4 u_mv;
+    uniform mat4 u_proj;
+    uniform float u_dpr;
+    uniform float u_refDist;
+    uniform float u_pass;     // 0: intact body, 1: dissolving points
+    uniform float u_coalesce; // 0 -> 1 opening focus
+    uniform float u_time;
+
+    varying float v_ink;
+    varying float v_alpha;
+    varying float v_isBack;
+
+    void main() {
+      bool isDetached = a_state > 0.0;
+
+      if (u_pass < 0.5) {
+        if (isDetached) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
+        }
+      } else {
+        if (!isDetached || a_state >= 1.0) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
+        }
+      }
+
+      vec3 pos = a_pos;
+      vec3 norm = a_norm;
+      float ao = a_meta.x;
+      float curv = a_meta.y;
+      float phase = a_meta.z;
+
+      float freq = 32.0 + fract(phase * 19.3) * 30.0;
+      float wave = sin(u_time * freq + phase * 62.8318);
+      float fade = 1.0;
+
+      if (!isDetached) {
+        // Opening coalescence from sparse linear haze into exact monument coordinates
+        float spread = 1.0 - u_coalesce;
+        if (spread > 0.001) {
+          float dirSign = fract(phase * 31.7) > 0.5 ? 1.0 : -1.0;
+          float distOff = spread * spread * (0.22 + fract(phase * 13.7) * 0.36);
+          pos += a_vibAxis * (dirSign * distOff) + norm * (spread * spread * 0.09);
+        }
+
+        float stress = clamp(-a_state, 0.0, 1.0);
+        if (stress > 0.01) {
+          pos += a_vibAxis * (wave * stress * stress * 0.0085);
+        }
+      } else {
+        float t = clamp(a_state, 0.0, 1.0);
+        float ease = 1.0 - pow(1.0 - t, 2.1);
+        float vibAmp = (0.007 + 0.015 * sin(t * 3.14159)) * (1.0 - t * 0.55);
+        float release = ease * (0.12 + fract(phase * 7.1) * 0.13);
+        pos += a_vibAxis * (wave * vibAmp) + norm * release;
+        fade = pow(max(0.0, 1.0 - t), 1.55) * 0.88;
+      }
+
+      vec4 mvPos = u_mv * vec4(pos, 1.0);
+      vec3 vNorm = normalize(mat3(u_mv) * norm);
+      vec3 viewDir = normalize(-mvPos.xyz);
+      float facing = dot(vNorm, viewDir);
+
+      gl_Position = u_proj * mvPos;
+      float dist = max(0.85, -mvPos.z);
+
+      vec3 lKey  = normalize(vec3(0.46, 0.84, 0.50));
+      vec3 lFill = normalize(vec3(-0.74, -0.16, 0.48));
+      vec3 nEval = facing >= 0.0 ? vNorm : -vNorm;
+
+      float diffKey  = max(dot(nEval, lKey), 0.0);
+      float diffFill = max(dot(nEval, lFill), 0.0);
+      float rim = pow(1.0 - max(dot(nEval, viewDir), 0.0), 2.1);
+
+      float shadeLight = clamp((0.10 + diffKey * 0.78 + diffFill * 0.16) * mix(0.28, 1.0, ao), 0.0, 1.0);
+      float inkDensity = mix(0.97, 0.22, smoothstep(0.06, 0.96, shadeLight));
+      inkDensity = clamp(inkDensity + rim * 0.34 + curv * 0.22, 0.18, 1.0);
+
+      v_isBack = 0.0;
+      if (!isDetached && facing < 0.0) {
+        v_isBack = 1.0;
+        inkDensity *= 0.40;
+      }
+
+      float baseSize = (1.02 + curv * 0.32 + (1.0 - shadeLight) * 0.38) * (u_refDist / dist) * u_dpr;
+      if (isDetached) {
+        baseSize *= (0.94 - clamp(a_state, 0.0, 1.0) * 0.36);
+      }
+
+      gl_PointSize = clamp(baseSize, 1.0 * u_dpr, 3.6 * u_dpr);
+      v_ink = inkDensity * (isDetached ? 1.0 : u_coalesce);
+      v_alpha = isDetached ? fade : 1.0;
+    }
+  `;
+
+  const ptFS = `
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+    #else
+      precision mediump float;
+    #endif
+
+    uniform vec3 u_bg;
+    uniform float u_pass;
+
+    varying float v_ink;
+    varying float v_alpha;
+    varying float v_isBack;
+
+    void main() {
+      vec2 d = abs(gl_PointCoord - 0.5);
+      float mask = 1.0 - smoothstep(0.36, 0.50, max(d.x, d.y));
+      vec3 inkCol = v_isBack > 0.5 ? vec3(0.34, 0.345, 0.36) : vec3(0.06, 0.063, 0.07);
+
+      if (u_pass < 0.5) {
+        vec3 col = mix(u_bg, inkCol, clamp(v_ink * mask, 0.0, 1.0));
+        gl_FragColor = vec4(col, 1.0);
+      } else {
+        float a = clamp(v_alpha * v_ink * mask, 0.0, 0.90);
+        if (a < 0.008) discard;
+        gl_FragColor = vec4(inkCol, a);
+      }
     }
   `;
 
@@ -626,9 +558,7 @@
     const p = gl.createProgram();
     gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
     gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
-    for (let i = 0; i < attribs.length; i++) {
-      gl.bindAttribLocation(p, i, attribs[i]);
-    }
+    for (let i = 0; i < attribs.length; i++) gl.bindAttribLocation(p, i, attribs[i]);
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
       throw new Error(gl.getProgramInfoLog(p));
@@ -636,82 +566,59 @@
     return p;
   }
 
-  const stoneProg = createProgram(stoneVS, stoneFS, ['a_pos', 'a_norm', 'a_origPos', 'a_ao', 'a_crack', 'a_faceType']);
   const floorProg = createProgram(floorVS, floorFS, ['a_pos']);
+  const occProg   = createProgram(occVS, occFS, ['a_pos', 'a_norm', 'a_alive']);
+  const ptProg    = createProgram(ptVS, ptFS, ['a_pos', 'a_norm', 'a_meta', 'a_vibAxis', 'a_state']);
 
-  const sUniforms = {
-    mv: gl.getUniformLocation(stoneProg, 'u_mv'),
-    proj: gl.getUniformLocation(stoneProg, 'u_proj'),
-    bg: gl.getUniformLocation(stoneProg, 'u_bg'),
-    colDark: gl.getUniformLocation(stoneProg, 'u_colDark'),
-    colMid: gl.getUniformLocation(stoneProg, 'u_colMid'),
-    colLight: gl.getUniformLocation(stoneProg, 'u_colLight'),
-    specAmt: gl.getUniformLocation(stoneProg, 'u_specAmt'),
-    grainScale: gl.getUniformLocation(stoneProg, 'u_grainScale'),
-    grainAmp: gl.getUniformLocation(stoneProg, 'u_grainAmp'),
-    floorY: gl.getUniformLocation(stoneProg, 'u_floorY')
-  };
-
-  const fUniforms = {
+  const fU = {
     mv: gl.getUniformLocation(floorProg, 'u_mv'),
     proj: gl.getUniformLocation(floorProg, 'u_proj'),
     bg: gl.getUniformLocation(floorProg, 'u_bg'),
-    massRatio: gl.getUniformLocation(floorProg, 'u_massRatio'),
-    rubbleRatio: gl.getUniformLocation(floorProg, 'u_rubbleRatio'),
+    intactRatio: gl.getUniformLocation(floorProg, 'u_intactRatio'),
+    coalesce: gl.getUniformLocation(floorProg, 'u_coalesce'),
     footRx: gl.getUniformLocation(floorProg, 'u_footRx'),
     footRz: gl.getUniformLocation(floorProg, 'u_footRz')
   };
-
-  gl.useProgram(stoneProg);
-  gl.uniform3f(sUniforms.bg, BG_R, BG_G, BG_B);
-  gl.uniform1f(sUniforms.floorY, FLOOR_Y);
-
-  if (matType === 0) {
-    // ライムストーン・石膏（背景に対して陰影がはっきり立つコントラスト調整）
-    gl.uniform3f(sUniforms.colDark,  0.30, 0.305, 0.315);
-    gl.uniform3f(sUniforms.colMid,   0.74, 0.735, 0.718);
-    gl.uniform3f(sUniforms.colLight, 0.975, 0.970, 0.955);
-    gl.uniform1f(sUniforms.specAmt,  0.07);
-    gl.uniform1f(sUniforms.grainScale, 15.0);
-    gl.uniform1f(sUniforms.grainAmp, 0.14);
-  } else if (matType === 1) {
-    // コンクリート・安山岩
-    gl.uniform3f(sUniforms.colDark,  0.18, 0.184, 0.190);
-    gl.uniform3f(sUniforms.colMid,   0.47, 0.466, 0.455);
-    gl.uniform3f(sUniforms.colLight, 0.74, 0.735, 0.720);
-    gl.uniform1f(sUniforms.specAmt,  0.09);
-    gl.uniform1f(sUniforms.grainScale, 11.5);
-    gl.uniform1f(sUniforms.grainAmp, 0.19);
-  } else {
-    // 玄武岩・黒鉛
-    gl.uniform3f(sUniforms.colDark,  0.055, 0.058, 0.064);
-    gl.uniform3f(sUniforms.colMid,   0.185, 0.188, 0.196);
-    gl.uniform3f(sUniforms.colLight, 0.40, 0.402, 0.412);
-    gl.uniform1f(sUniforms.specAmt,  0.19);
-    gl.uniform1f(sUniforms.grainScale, 19.0);
-    gl.uniform1f(sUniforms.grainAmp, 0.15);
-  }
+  const oU = {
+    mv: gl.getUniformLocation(occProg, 'u_mv'),
+    proj: gl.getUniformLocation(occProg, 'u_proj'),
+    bg: gl.getUniformLocation(occProg, 'u_bg')
+  };
+  const pU = {
+    mv: gl.getUniformLocation(ptProg, 'u_mv'),
+    proj: gl.getUniformLocation(ptProg, 'u_proj'),
+    dpr: gl.getUniformLocation(ptProg, 'u_dpr'),
+    refDist: gl.getUniformLocation(ptProg, 'u_refDist'),
+    pass: gl.getUniformLocation(ptProg, 'u_pass'),
+    coalesce: gl.getUniformLocation(ptProg, 'u_coalesce'),
+    time: gl.getUniformLocation(ptProg, 'u_time'),
+    bg: gl.getUniformLocation(ptProg, 'u_bg')
+  };
 
   gl.useProgram(floorProg);
-  gl.uniform3f(fUniforms.bg, BG_R, BG_G, BG_B);
+  gl.uniform3f(fU.bg, BG_R, BG_G, BG_B);
 
-  // 床面クアッドVBO（上面+YがCCW表）
+  gl.useProgram(occProg);
+  gl.uniform3f(oU.bg, BG_R, BG_G, BG_B);
+
+  gl.useProgram(ptProg);
+  gl.uniform3f(pU.bg, BG_R, BG_G, BG_B);
+
   const floorSize = 11.0;
-  const floorVerts = new Float32Array([
+  const floorVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, floorVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
     -floorSize, FLOOR_Y, -floorSize,
     -floorSize, FLOOR_Y,  floorSize,
      floorSize, FLOOR_Y,  floorSize,
     -floorSize, FLOOR_Y, -floorSize,
      floorSize, FLOOR_Y,  floorSize,
      floorSize, FLOOR_Y, -floorSize
-  ]);
-  const floorVbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, floorVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, floorVerts, gl.STATIC_DRAW);
+  ]), gl.STATIC_DRAW);
 
-  // =========================================================================
-  // 5. SDFプリミティブ＆6系統のプロシージャル彫刻ビルダー
-  // =========================================================================
+  // -------------------------------------------------------------------------
+  // 4. Procedural monument SDF (6 precarious architectural silhouettes)
+  // -------------------------------------------------------------------------
   function smin(a, b, k) {
     const h = Math.max(k - Math.abs(a - b), 0.0) / k;
     return Math.min(a, b) - h * h * k * 0.25;
@@ -750,274 +657,251 @@
     return [x * c - y * s, x * s + y * c];
   }
 
-  function createSculptureSDF() {
-    const leanZ = range(-0.07, 0.07);
-    const leanX = range(-0.05, 0.05);
-    const strataOn = rand() < 0.35;
-    const strataFreq = range(14, 24);
-    const strataAmp = range(0.008, 0.015);
-
+  function createMonumentSDF() {
+    const leanZ = range(-0.06, 0.06);
+    const leanX = range(-0.04, 0.04);
     let shapeFn;
 
     if (arch === 0) {
-      const bx = range(0.56, 0.78);
-      const by = range(1.06, 1.26);
-      const bz = range(0.46, 0.68);
-      const taper = range(-0.14, 0.16);
-      const twist = range(-0.22, 0.22);
-
-      const planes = [];
-      const pCount = 2 + Math.floor(rand() * 2);
-      for (let i = 0; i < pCount; i++) {
-        let nx = range(-1, 1), ny = range(0.35, 1.0) * (rand() < 0.75 ? 1 : -1), nz = range(-1, 1);
-        const l = Math.hypot(nx, ny, nz) || 1;
-        planes.push({ nx: nx / l, ny: ny / l, nz: nz / l, d: range(0.58, 0.88) });
-      }
-
-      const cleftY = range(-0.32, 0.35);
-      const cleftSide = rand() < 0.5 ? 1 : -1;
-      const cleftTilt = range(-0.26, 0.26);
-      const cleftH = range(0.09, 0.16);
-      const hasWindow = rand() < 0.55;
-      const winY = -cleftY * 0.7 + range(-0.18, 0.18);
-      const winW = range(0.18, 0.28);
-      const winH = range(0.24, 0.40);
+      // Cantilevered razor slab: massive broad face, extreme knife-edge profile
+      const bx = range(0.74, 0.94);
+      const by = range(1.16, 1.32);
+      const bz = range(0.16, 0.25);
+      const tilt = range(0.12, 0.24) * (rand() < 0.5 ? 1 : -1);
+      const twist = range(-0.18, 0.18);
+      const slitY = range(-0.24, 0.34);
+      const slitSide = rand() < 0.5 ? 1 : -1;
+      const slitH = range(0.045, 0.085);
+      const topShearX = range(-0.55, 0.55);
 
       shapeFn = (x, y, z) => {
-        const [rx, rz] = rotY2(x, z, y * twist);
-        const tScale = 1.0 + y * taper * 0.4;
-        let d = sdRoundBox(rx * tScale, y, rz * tScale, bx, by, bz, 0.045);
-
-        for (let i = 0; i < planes.length; i++) {
-          const p = planes[i];
-          d = smax(d, rx * p.nx + y * p.ny + rz * p.nz - p.d, 0.04);
-        }
-        const [cx, cy] = rotZ2(rx - cleftSide * (bx * 0.42), y - cleftY, cleftTilt);
-        d = smax(d, -sdRoundBox(cx, cy, rz, bx * 0.72, cleftH, bz * 1.4, 0.025), 0.035);
-
-        if (hasWindow) {
-          d = smax(d, -sdRoundBox(rx - (-cleftSide * 0.08), y - winY, rz, winW, winH, bz * 1.6, 0.04), 0.045);
-        }
-        return d * 0.92;
-      };
-    } else if (arch === 1) {
-      const rx = range(0.76, 0.95);
-      const ry = range(1.10, 1.30);
-      const rz = range(0.54, 0.72);
-      const bend = range(-0.24, 0.24);
-      const twist = range(-0.40, 0.40);
-      const flatTop = rand() < 0.45;
-
-      const h1x = range(-0.16, 0.16);
-      const h1y = range(-0.16, 0.24);
-      const h1r = range(0.24, 0.35);
-      const h1Ang = range(-0.35, 0.35);
-
-      const hasSecondHole = rand() < 0.6;
-      const h2x = -h1x + (h1x >= 0 ? -0.22 : 0.22);
-      const h2y = h1y > 0 ? range(-0.60, -0.32) : range(0.32, 0.60);
-      const h2r = range(0.16, 0.24);
-
-      const scoopSide = rand() < 0.5 ? 1 : -1;
-      const scoopY = range(-0.32, 0.32);
-      const scoopR = range(0.44, 0.60);
-
-      shapeFn = (x, y, z) => {
-        const bx = x - Math.sin(y * 1.4) * bend * 0.45;
-        const [tx, tz] = rotY2(bx, z, y * twist);
-        let d = sdEllipsoid(tx, y, tz, rx, ry, rz);
-
-        d = smax(d, -(y + ry * 0.85), 0.08);
-        if (flatTop) d = smax(d, y - ry * 0.84, 0.09);
-
-        const [hx, hz] = rotY2(tx - h1x, tz, h1Ang);
-        d = smax(d, -sdCylZ(hx, (y - h1y) * 0.82, hz, h1r, 2.0), 0.13);
-
-        if (hasSecondHole) {
-          d = smax(d, -sdCylZ(tx - h2x, y - h2y, tz, h2r, 2.0), 0.10);
-        }
-        const scoop = Math.hypot(tx - scoopSide * (rx * 0.92), y - scoopY, tz - 0.25) - scoopR;
-        d = smax(d, -scoop, 0.16);
+        const [tx, ty] = rotZ2(x, y, tilt);
+        const [rx, rz] = rotY2(tx, z, ty * twist);
+        let d = sdRoundBox(rx, ty, rz, bx, by, bz, 0.016);
+        d = smax(d, (ty - by * 0.78) + rx * topShearX, 0.018);
+        d = smax(d, -(y + 1.18), 0.016);
+        // Deep horizontal incision near center of gravity
+        const cut = sdRoundBox(rx - slitSide * (bx * 0.36), ty - slitY, rz, bx * 0.72, slitH, bz * 2.2, 0.01);
+        d = smax(d, -cut, 0.014);
+        // Narrow vertical aperture
+        const win = sdRoundBox(rx + slitSide * 0.18, ty + 0.18, rz, 0.12, 0.42, bz * 2.4, 0.014);
+        d = smax(d, -win, 0.018);
         return d * 0.88;
       };
+    } else if (arch === 1) {
+      // Precariously poised pierced monolith on a tapered fulcrum
+      const rx = range(0.78, 0.96);
+      const ry = range(1.16, 1.32);
+      const rz = range(0.42, 0.58);
+      const lean = range(0.10, 0.20) * (rand() < 0.5 ? 1 : -1);
+      const twist = range(-0.36, 0.36);
+
+      const h1x = range(-0.12, 0.12);
+      const h1y = range(0.04, 0.34);
+      const h1r = range(0.28, 0.40);
+      const h1Ang = range(-0.32, 0.32);
+
+      const scoopSide = rand() < 0.5 ? 1 : -1;
+      const scoopR = range(0.54, 0.70);
+
+      shapeFn = (x, y, z) => {
+        const [lx, ly] = rotZ2(x, y, lean);
+        const [tx, tz] = rotY2(lx, z, ly * twist);
+        // Taper the base sharply so mass looms over a delicate contact point
+        const pinch = y < -0.25 ? 1.0 + (-0.25 - y) * 0.75 : 1.0;
+        let d = sdEllipsoid(tx * pinch, ly, tz * (0.9 + pinch * 0.15), rx, ry, rz);
+        d = smax(d, -(y + 1.16), 0.035);
+        const [hx, hz] = rotY2(tx - h1x, tz, h1Ang);
+        d = smax(d, -sdCylZ(hx, (ly - h1y) * 0.78, hz, h1r, 2.0), 0.09);
+        const scoop = Math.hypot(tx - scoopSide * (rx * 0.94), ly + 0.32, tz - 0.18) - scoopR;
+        d = smax(d, -scoop, 0.12);
+        return d * 0.84;
+      };
     } else if (arch === 2) {
-      const count = 3 + Math.floor(rand() * 3);
+      // Off-axis poised cairn: offset masses balanced in silent tension
+      const count = 4 + Math.floor(rand() * 2);
       const segs = [];
-      const totalH = range(2.12, 2.42);
+      const totalH = range(2.26, 2.48);
       const stepH = totalH / count;
       let curY = -totalH * 0.5 + stepH * 0.5;
+      let driftX = 0;
 
       for (let i = 0; i < count; i++) {
+        const sign = (i % 2 === 0 ? 1 : -1) * (rand() < 0.7 ? 1 : -1);
+        driftX = Math.max(-0.24, Math.min(0.24, driftX + sign * range(0.08, 0.18)));
         segs.push({
           kind: Math.floor(rand() * 3),
           y: curY,
-          ox: range(-0.13, 0.13),
-          oz: range(-0.13, 0.13),
-          sx: range(0.42, 0.72),
-          sy: stepH * range(0.58, 0.72),
-          sz: range(0.42, 0.72),
-          rot: range(-0.8, 0.8),
-          tilt: range(-0.20, 0.20)
+          ox: i === 0 ? 0 : driftX,
+          oz: i === 0 ? 0 : range(-0.14, 0.14),
+          sx: range(0.32, 0.74) * (i === 0 ? 0.65 : 1.0),
+          sy: stepH * range(0.46, 0.66),
+          sz: range(0.28, 0.58) * (i === 0 ? 0.68 : 1.0),
+          rot: range(-0.9, 0.9),
+          tilt: range(-0.22, 0.22)
         });
         curY += stepH * 0.92;
       }
-      const blendK = range(0.05, 0.12);
+      const blendK = range(0.025, 0.06);
 
       shapeFn = (x, y, z) => {
-        let d = sdRoundBox(x, y, z, 0.24, totalH * 0.44, 0.24, 0.05);
+        let d = sdRoundBox(x, y, z, 0.11, totalH * 0.44, 0.11, 0.02);
         for (let i = 0; i < segs.length; i++) {
           const s = segs[i];
           const [rx, rz] = rotY2(x - s.ox, z - s.oz, s.rot);
           const [tx, ty] = rotZ2(rx, y - s.y, s.tilt);
           let sd;
           if (s.kind === 0) {
-            sd = sdRoundBox(tx, ty, rz, s.sx, s.sy, s.sz, 0.05);
+            sd = sdRoundBox(tx, ty, rz, s.sx, s.sy, s.sz, 0.02);
           } else if (s.kind === 1) {
             sd = sdOctahedron(tx / (s.sx * 1.45), ty / (s.sy * 1.45), rz / (s.sz * 1.45), 1.0) * Math.min(s.sx, s.sy, s.sz) * 1.35;
           } else {
-            sd = sdEllipsoid(tx, ty, rz, s.sx * 1.1, s.sy * 1.15, s.sz * 1.1);
+            sd = sdEllipsoid(tx, ty, rz, s.sx * 1.05, s.sy * 1.1, s.sz * 1.05);
           }
           d = smin(d, sd, blendK);
         }
-        return d * 0.9;
+        return d * 0.88;
       };
     } else if (arch === 3) {
-      const tierCount = 3 + Math.floor(rand() * 2);
-      const tiers = [];
-      for (let i = 0; i < tierCount; i++) {
-        const t = i / (tierCount - 1);
-        tiers.push({
-          ox: range(-0.22, 0.22) * (i === 0 ? 0.3 : 1.0),
-          oy: -0.78 + t * 1.50,
-          oz: range(-0.20, 0.20) * (i === 0 ? 0.3 : 1.0),
-          w: range(0.45, 0.86) * (1.12 - t * 0.34),
-          h: range(0.32, 0.46),
-          d: range(0.42, 0.76) * (1.08 - t * 0.25),
-          rot: (rand() < 0.35 ? range(-0.4, 0.4) : 0)
-        });
-      }
-      let sx = range(-0.85, 0.85), sy = range(0.4, 0.9), sz = range(-0.85, 0.85);
-      const sl = Math.hypot(sx, sy, sz) || 1;
-      sx /= sl; sy /= sl; sz /= sl;
-      const shearD = range(0.68, 0.96);
+      // Brutalist cantilever: heavy upper overhang projecting off a narrow shaft
+      const side = rand() < 0.5 ? 1 : -1;
+      const shaftW = range(0.24, 0.34);
+      const shaftD = range(0.32, 0.46);
+      const overW = range(0.76, 0.96);
+      const overH = range(0.36, 0.54);
+      const overY = range(0.46, 0.72);
+      const midW = range(0.48, 0.68);
+      const midY = range(-0.24, 0.06);
+      const shearTilt = range(-0.35, 0.35);
 
       shapeFn = (x, y, z) => {
-        let d = sdRoundBox(x, y, z, 0.34, 0.92, 0.34, 0.04);
-        for (let i = 0; i < tiers.length; i++) {
-          const tr = tiers[i];
-          const [rx, rz] = rotY2(x - tr.ox, z - tr.oz, tr.rot);
-          d = smin(d, sdRoundBox(rx, y - tr.oy, rz, tr.w, tr.h, tr.d, 0.035), 0.04);
-        }
-        d = smax(d, x * sx + y * sy + z * sz - shearD, 0.03);
-        return d * 0.92;
+        const shaft = sdRoundBox(x + side * 0.34, y + 0.04, z, shaftW, 1.14, shaftD, 0.018);
+        const [ox, oy] = rotZ2(x - side * 0.16, y - overY, shearTilt * 0.25);
+        const overhang = sdRoundBox(ox, oy, z, overW, overH, shaftD * 1.12, 0.020);
+        const midBlock = sdRoundBox(x - side * 0.06, y - midY, z + 0.08, midW, 0.20, shaftD * 0.85, 0.016);
+        let d = smin(shaft, overhang, 0.03);
+        d = smin(d, midBlock, 0.025);
+        // Diagonal crown slice
+        d = smax(d, (y - 1.12) + x * shearTilt * 0.75, 0.018);
+        d = smax(d, -(y + 1.16), 0.016);
+        return d * 0.90;
       };
     } else if (arch === 4) {
-      const sides = [3, 4, 5, 6][Math.floor(rand() * 4)];
-      const baseR = range(0.62, 0.80);
-      const topScale = range(0.55, 1.14);
-      const halfH = range(1.10, 1.28);
-      const twistRate = range(0.55, 1.12) * (rand() < 0.5 ? 1 : -1);
+      // Slender torsion spire: razor-edged twisted obelisk
+      const sides = [3, 4, 5][Math.floor(rand() * 3)];
+      const baseR = range(0.36, 0.52);
+      const topScale = range(0.32, 0.68);
+      const halfH = range(1.22, 1.34);
+      const twistRate = range(0.85, 1.55) * (rand() < 0.5 ? 1 : -1);
       const angles = [];
       for (let k = 0; k < sides; k++) {
         const a = (k / sides) * Math.PI * 2;
         angles.push([Math.cos(a), Math.sin(a)]);
       }
-
-      const scoopOn = rand() < 0.72;
-      const scoopX = range(0.48, 0.72) * (rand() < 0.5 ? 1 : -1);
-      const scoopY = range(-0.32, 0.32);
-      const scoopZ = range(-0.32, 0.32);
-      const scoopR = range(0.42, 0.60);
-      const topTiltX = range(-0.42, 0.42);
-      const topTiltZ = range(-0.42, 0.42);
+      const scoopX = range(0.32, 0.52) * (rand() < 0.5 ? 1 : -1);
+      const scoopY = range(-0.28, 0.32);
+      const scoopR = range(0.36, 0.52);
+      const topTiltX = range(-0.55, 0.55);
 
       shapeFn = (x, y, z) => {
         const [rx, rz] = rotY2(x, z, y * twistRate);
-        const rHere = baseR * (1.0 + (y / halfH) * (topScale - 1.0) * 0.5);
+        const rHere = baseR * (1.0 + (y / halfH) * (topScale - 1.0) * 0.55);
         let d = -1e5;
         for (let k = 0; k < sides; k++) {
-          d = smax(d, rx * angles[k][0] + rz * angles[k][1] - rHere, 0.055);
+          d = smax(d, rx * angles[k][0] + rz * angles[k][1] - rHere, 0.018);
         }
-        const topPlane = (y - halfH * 0.92) + x * topTiltX + z * topTiltZ;
-        d = smax(d, topPlane * 0.85, 0.04);
-        d = smax(d, -(y + halfH), 0.04);
-        if (scoopOn) {
-          d = smax(d, -(Math.hypot(x - scoopX, y - scoopY, z - scoopZ) - scoopR), 0.08);
-        }
+        d = smax(d, (y - halfH * 0.90) + x * topTiltX, 0.018);
+        d = smax(d, -(y + halfH), 0.018);
+        d = smax(d, -(Math.hypot(x - scoopX, y - scoopY, z) - scoopR), 0.04);
         return d * 0.84;
       };
     } else {
-      const spread = range(0.46, 0.60);
-      const leanIn = range(0.16, 0.28);
-      const pierW = range(0.28, 0.38);
-      const pierD = range(0.42, 0.56);
-      const pierH = range(1.02, 1.18);
-      const lintelY = range(0.58, 0.76);
-      const lintelW = range(0.84, 1.02);
-      const lintelH = range(0.28, 0.40);
-      const lintelTilt = range(-0.18, 0.18);
-      const asym = range(-0.13, 0.13);
+      // Slender megalithic portal: fragile legs supporting a massive canted lintel
+      const spread = range(0.50, 0.66);
+      const leanIn = range(0.08, 0.18);
+      const pierW = range(0.14, 0.21);
+      const pierD = range(0.24, 0.34);
+      const pierH = range(1.06, 1.18);
+      const lintelY = range(0.68, 0.86);
+      const lintelW = range(0.92, 1.12);
+      const lintelH = range(0.28, 0.42);
+      const lintelTilt = range(0.10, 0.24) * (rand() < 0.5 ? 1 : -1);
+      const asym = range(-0.14, 0.14);
 
       shapeFn = (x, y, z) => {
-        const [lx, ly] = rotZ2(x + spread, y + 0.08, -leanIn);
-        const leftPier = sdRoundBox(lx, ly, z - asym, pierW, pierH, pierD, 0.045);
-        const [rx, ry] = rotZ2(x - spread, y + 0.08, leanIn);
-        const rightPier = sdRoundBox(rx, ry, z + asym, pierW, pierH, pierD, 0.045);
+        const [lx, ly] = rotZ2(x + spread, y + 0.10, -leanIn);
+        const leftPier = sdRoundBox(lx, ly, z - asym, pierW, pierH, pierD, 0.018);
+        const [rx, ry] = rotZ2(x - spread, y + 0.10, leanIn);
+        const rightPier = sdRoundBox(rx, ry, z + asym, pierW, pierH, pierD, 0.018);
         const [tx, ty] = rotZ2(x, y - lintelY, lintelTilt);
-        const lintel = sdRoundBox(tx, ty, z, lintelW, lintelH, pierD * 1.08, 0.055);
+        const lintel = sdRoundBox(tx, ty, z, lintelW, lintelH, pierD * 1.45, 0.024);
 
-        let d = smin(leftPier, rightPier, 0.14);
-        d = smin(d, lintel, 0.12);
-        d = smax(d, -(y + 1.12), 0.04);
-        return d * 0.9;
+        let d = smin(leftPier, rightPier, 0.06);
+        d = smin(d, lintel, 0.055);
+        d = smax(d, -(y + 1.16), 0.016);
+        return d * 0.88;
       };
     }
 
     return function sdf(x, y, z) {
       const [px, py] = rotZ2(x, y, leanZ);
       const [pz, py2] = rotZ2(z, py, leanX);
-      let d = shapeFn(px, py2, pz);
-      if (strataOn) d += Math.sin(py2 * strataFreq) * strataAmp;
-      const bound = sdBox(x, y, z, 1.38, 1.38, 1.38);
+      const d = shapeFn(px, py2, pz);
+      const bound = sdBox(x, y, z, 1.40, 1.40, 1.40);
       return Math.max(d, bound);
     };
   }
 
-  const evalSDF = createSculptureSDF();
+  const evalSDF = createMonumentSDF();
 
-  function sdfGrad(x, y, z) {
-    const e = 0.004;
-    const gx = evalSDF(x + e, y, z) - evalSDF(x - e, y, z);
-    const gy = evalSDF(x, y + e, z) - evalSDF(x, y - e, z);
-    const gz = evalSDF(x, y, z + e) - evalSDF(x, y, z - e);
+  function sdfGradFast(x, y, z) {
+    const e = 0.0045;
+    const d1 = evalSDF(x + e, y - e, z - e);
+    const d2 = evalSDF(x - e, y - e, z + e);
+    const d3 = evalSDF(x - e, y + e, z - e);
+    const d4 = evalSDF(x + e, y + e, z + e);
+    const gx = d1 - d2 - d3 + d4;
+    const gy = -d1 - d2 + d3 + d4;
+    const gz = -d1 + d2 - d3 + d4;
     const l = Math.hypot(gx, gy, gz) || 1;
     return [gx / l, gy / l, gz / l];
   }
 
-  // =========================================================================
-  // 6. Surface Nets 抽出 ＋ 接地アライメント ＋ 3D石片プリズム構築
-  // =========================================================================
-  const N = 29;
-  const G = N + 1;
-  const HALF = 1.60;
-  const STEP = (HALF * 2) / N;
+  const wavePh1 = range(0, Math.PI * 2);
+  const wavePh2 = range(0, Math.PI * 2);
+  function smoothThreshold(x, y, z) {
+    const hNorm = Math.max(0, Math.min(1, (y - FLOOR_Y) / 2.55));
+    const wave =
+      Math.sin(x * 1.7 + y * 1.2 + wavePh1) * 0.13 +
+      Math.cos(z * 1.9 - y * 1.4 + wavePh2) * 0.11 +
+      Math.sin((x - z) * 1.3 + y * 0.8) * 0.07;
+    return Math.max(0.14, Math.min(0.95, 0.56 - hNorm * 0.20 + wave));
+  }
 
-  const field = new Float32Array(G * G * G);
-  for (let z = 0; z < G; z++) {
-    const pz = -HALF + z * STEP;
-    for (let y = 0; y < G; y++) {
-      const py = -HALF + y * STEP;
-      const rowOff = (z * G + y) * G;
-      for (let x = 0; x < G; x++) {
-        field[rowOff + x] = evalSDF(-HALF + x * STEP, py, pz);
+  // -------------------------------------------------------------------------
+  // 5. Surface sampling (82,000 coordinates) + mesh occluder extraction
+  // -------------------------------------------------------------------------
+  const CN = 34;
+  const CG = CN + 1;
+  const CHALF = 1.56;
+  const CSTEP = (CHALF * 2) / CN;
+
+  const coarseField = new Float32Array(CG * CG * CG);
+  for (let z = 0; z < CG; z++) {
+    const pz = -CHALF + z * CSTEP;
+    for (let y = 0; y < CG; y++) {
+      const py = -CHALF + y * CSTEP;
+      const rowOff = (z * CG + y) * CG;
+      for (let x = 0; x < CG; x++) {
+        coarseField[rowOff + x] = evalSDF(-CHALF + x * CSTEP, py, pz);
       }
     }
   }
 
-  const cellVert = new Int32Array(N * N * N).fill(-1);
-  const verts = [];
-  const vNorms = [];
-  const vAOs = [];
+  const activeVoxels = [];
+  const cellVert = new Int32Array(CN * CN * CN).fill(-1);
+  const occVerts = [];
+  const occNorms = [];
 
   const CUBE_EDGES = [
     [0, 1], [2, 3], [4, 5], [6, 7],
@@ -1029,22 +913,20 @@
     [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]
   ];
 
-  let minXAll = Infinity, maxXAll = -Infinity;
-  let minYAll = Infinity, maxYAll = -Infinity;
-  let minZAll = Infinity, maxZAll = -Infinity;
-
-  for (let z = 0; z < N; z++) {
-    for (let y = 0; y < N; y++) {
-      for (let x = 0; x < N; x++) {
+  for (let z = 0; z < CN; z++) {
+    for (let y = 0; y < CN; y++) {
+      for (let x = 0; x < CN; x++) {
         let mask = 0;
         const vals = new Float32Array(8);
         for (let c = 0; c < 8; c++) {
           const o = CORNER_OFF[c];
-          const v = field[((z + o[2]) * G + (y + o[1])) * G + (x + o[0])];
+          const v = coarseField[((z + o[2]) * CG + (y + o[1])) * CG + (x + o[0])];
           vals[c] = v;
           if (v < 0) mask |= (1 << c);
         }
         if (mask === 0 || mask === 255) continue;
+
+        activeVoxels.push(x, y, z);
 
         let sx = 0, sy = 0, sz = 0, cnt = 0;
         for (let e = 0; e < 12; e++) {
@@ -1061,392 +943,377 @@
         }
         if (cnt === 0) continue;
 
-        const minX = -HALF + x * STEP;
-        const minY = -HALF + y * STEP;
-        const minZ = -HALF + z * STEP;
-        let px = minX + (sx / cnt) * STEP;
-        let py = minY + (sy / cnt) * STEP;
-        let pz = minZ + (sz / cnt) * STEP;
+        let px = -CHALF + (x + sx / cnt) * CSTEP;
+        let py = -CHALF + (y + sy / cnt) * CSTEP;
+        let pz = -CHALF + (z + sz / cnt) * CSTEP;
+        const d = evalSDF(px, py, pz);
+        const gn = sdfGradFast(px, py, pz);
+        px -= gn[0] * d; py -= gn[1] * d; pz -= gn[2] * d;
 
-        const pad = STEP * 0.12;
-        for (let it = 0; it < 2; it++) {
-          const d = evalSDF(px, py, pz);
-          const g = sdfGrad(px, py, pz);
-          const stepD = Math.max(-STEP * 0.4, Math.min(STEP * 0.4, d));
-          px = Math.max(minX - pad, Math.min(minX + STEP + pad, px - g[0] * stepD));
-          py = Math.max(minY - pad, Math.min(minY + STEP + pad, py - g[1] * stepD));
-          pz = Math.max(minZ - pad, Math.min(minZ + STEP + pad, pz - g[2] * stepD));
-        }
-
-        const gn = sdfGrad(px, py, pz);
-        const ao1 = evalSDF(px + gn[0] * 0.08, py + gn[1] * 0.08, pz + gn[2] * 0.08) / 0.08;
-        const ao2 = evalSDF(px + gn[0] * 0.22, py + gn[1] * 0.22, pz + gn[2] * 0.22) / 0.22;
-        const ao3 = evalSDF(px + gn[0] * 0.45, py + gn[1] * 0.45, pz + gn[2] * 0.45) / 0.45;
-        const ao = Math.max(0.0, Math.min(1.0, ao1 * 0.45 + ao2 * 0.35 + ao3 * 0.20));
-
-        if (px < minXAll) minXAll = px;
-        if (px > maxXAll) maxXAll = px;
-        if (py < minYAll) minYAll = py;
-        if (py > maxYAll) maxYAll = py;
-        if (pz < minZAll) minZAll = pz;
-        if (pz > maxZAll) maxZAll = pz;
-
-        const idx = verts.length;
-        verts.push([px, py, pz]);
-        vNorms.push(gn);
-        vAOs.push(ao);
-        cellVert[(z * N + y) * N + x] = idx;
+        cellVert[(z * CN + y) * CN + x] = occVerts.length;
+        occVerts.push([px, py, pz]);
+        occNorms.push(gn);
       }
+    }
+  }
+
+  const TARGET_POINTS = 82000;
+  const voxelCount = activeVoxels.length / 3;
+  const rawPerVoxel = Math.max(4, Math.ceil((TARGET_POINTS * 1.10) / Math.max(1, voxelCount)));
+
+  const tmpPos = new Float32Array(TARGET_POINTS * 3);
+  const tmpNorm = new Float32Array(TARGET_POINTS * 3);
+  const tmpAo = new Float32Array(TARGET_POINTS);
+  const tmpCurv = new Float32Array(TARGET_POINTS);
+
+  let bodyCount = 0;
+  let minXAll = Infinity, maxXAll = -Infinity;
+  let minYAll = Infinity, maxYAll = -Infinity;
+  let minZAll = Infinity, maxZAll = -Infinity;
+
+  const voxOrder = new Int32Array(voxelCount);
+  for (let i = 0; i < voxelCount; i++) voxOrder[i] = i;
+  for (let i = voxelCount - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = voxOrder[i]; voxOrder[i] = voxOrder[j]; voxOrder[j] = tmp;
+  }
+
+  for (let vi = 0; vi < voxelCount && bodyCount < TARGET_POINTS; vi++) {
+    const idx3 = voxOrder[vi] * 3;
+    const vx = activeVoxels[idx3];
+    const vy = activeVoxels[idx3 + 1];
+    const vz = activeVoxels[idx3 + 2];
+
+    const baseX = -CHALF + vx * CSTEP;
+    const baseY = -CHALF + vy * CSTEP;
+    const baseZ = -CHALF + vz * CSTEP;
+
+    const i0 = (vz * CG + vy) * CG + vx;
+    const g0x = coarseField[i0 + 1] - coarseField[i0];
+    const g0y = coarseField[i0 + CG] - coarseField[i0];
+    const g0z = coarseField[i0 + CG * CG] - coarseField[i0];
+    const g0l = Math.hypot(g0x, g0y, g0z) || 1;
+    const igx = g0x / g0l, igy = g0y / g0l, igz = g0z / g0l;
+
+    for (let s = 0; s < rawPerVoxel && bodyCount < TARGET_POINTS; s++) {
+      let px = baseX + rand() * CSTEP;
+      let py = baseY + rand() * CSTEP;
+      let pz = baseZ + rand() * CSTEP;
+
+      let d = evalSDF(px, py, pz);
+      px -= igx * d; py -= igy * d; pz -= igz * d;
+
+      d = evalSDF(px, py, pz);
+      const gn = sdfGradFast(px, py, pz);
+      px -= gn[0] * d; py -= gn[1] * d; pz -= gn[2] * d;
+
+      d = evalSDF(px, py, pz);
+      if (Math.abs(d) > 0.022) continue;
+      px -= gn[0] * d; py -= gn[1] * d; pz -= gn[2] * d;
+
+      const ao1 = evalSDF(px + gn[0] * 0.09, py + gn[1] * 0.09, pz + gn[2] * 0.09) / 0.09;
+      const ao2 = evalSDF(px + gn[0] * 0.28, py + gn[1] * 0.28, pz + gn[2] * 0.28) / 0.28;
+      const ao = Math.max(0.0, Math.min(1.0, ao1 * 0.55 + ao2 * 0.45));
+      const curv = Math.max(0.0, Math.min(1.0, (0.94 - ao1) * 2.5));
+
+      if (px < minXAll) minXAll = px;
+      if (px > maxXAll) maxXAll = px;
+      if (py < minYAll) minYAll = py;
+      if (py > maxYAll) maxYAll = py;
+      if (pz < minZAll) minZAll = pz;
+      if (pz > maxZAll) maxZAll = pz;
+
+      const p3 = bodyCount * 3;
+      tmpPos[p3] = px; tmpPos[p3 + 1] = py; tmpPos[p3 + 2] = pz;
+      tmpNorm[p3] = gn[0]; tmpNorm[p3 + 1] = gn[1]; tmpNorm[p3 + 2] = gn[2];
+      tmpAo[bodyCount] = ao;
+      tmpCurv[bodyCount] = curv;
+      bodyCount++;
     }
   }
 
   const centerX = (minXAll + maxXAll) * 0.5;
   const centerZ = (minZAll + maxZAll) * 0.5;
-  const footRx = Math.max(0.45, (maxXAll - minXAll) * 0.55);
-  const footRz = Math.max(0.45, (maxZAll - minZAll) * 0.55);
-  const shiftY = FLOOR_Y - minYAll + 0.002;
-
-  for (let i = 0; i < verts.length; i++) {
-    verts[i][0] -= centerX;
-    verts[i][1] += shiftY;
-    verts[i][2] -= centerZ;
-  }
+  const sculptHeight = Math.max(0.8, maxYAll - minYAll);
+  const sculptRadius = Math.max(0.45, Math.hypot((maxXAll - minXAll) * 0.5, (maxZAll - minZAll) * 0.5));
+  const footRx = Math.max(0.42, (maxXAll - minXAll) * 0.54);
+  const footRz = Math.max(0.42, (maxZAll - minZAll) * 0.54);
+  const shiftY = FLOOR_Y - minYAll + 0.004;
 
   gl.useProgram(floorProg);
-  gl.uniform1f(fUniforms.footRx, footRx);
-  gl.uniform1f(fUniforms.footRz, footRz);
+  gl.uniform1f(fU.footRx, footRx);
+  gl.uniform1f(fU.footRz, footRz);
 
-  const decayMode = Math.floor(rand() * 3);
-  let ddx = range(-1, 1), ddy = range(0.3, 1.0), ddz = range(-1, 1);
-  const ddLen = Math.hypot(ddx, ddy, ddz) || 1;
-  ddx /= ddLen; ddy /= ddLen; ddz /= ddLen;
-  const epiX = range(-0.6, 0.6), epiY = range(-0.5, 0.9), epiZ = range(-0.6, 0.6);
-
-  const triangles = [];
-
-  function normalize3(x, y, z) {
-    const l = Math.hypot(x, y, z) || 1;
-    return [x / l, y / l, z / l];
+  for (let i = 0; i < occVerts.length; i++) {
+    occVerts[i][0] -= centerX;
+    occVerts[i][1] += shiftY;
+    occVerts[i][2] -= centerZ;
   }
 
-  function pushTriangle(i0, i1, i2) {
-    const a = verts[i0], b = verts[i1], c = verts[i2];
-    const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
-    const e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
-    let fnx = e1y * e2z - e1z * e2y;
-    let fny = e1z * e2x - e1x * e2z;
-    let fnz = e1x * e2y - e1y * e2x;
-    const fLen = Math.hypot(fnx, fny, fnz);
-    if (fLen < 1e-7) return;
-    fnx /= fLen; fny /= fLen; fnz /= fLen;
+  function posToCell(x, y, z) {
+    const gx = Math.max(0, Math.min(GX - 1, Math.floor(((x + BOUND_XZ) / (BOUND_XZ * 2)) * GX)));
+    const gy = Math.max(0, Math.min(GY - 1, Math.floor(((y - BOUND_Y_MIN) / (BOUND_Y_MAX - BOUND_Y_MIN)) * GY)));
+    const gz = Math.max(0, Math.min(GZ - 1, Math.floor(((z + BOUND_XZ) / (BOUND_XZ * 2)) * GZ)));
+    return (gz * GY + gy) * GX + gx;
+  }
 
-    const na = vNorms[i0], nb = vNorms[i1], nc = vNorms[i2];
-    const blendN = (vn) => {
-      const dp = vn[0] * fnx + vn[1] * fny + vn[2] * fnz;
-      const wFace = dp < 0.78 ? 0.88 : 0.28;
-      return normalize3(
-        vn[0] * (1 - wFace) + fnx * wFace,
-        vn[1] * (1 - wFace) + fny * wFace,
-        vn[2] * (1 - wFace) + fnz * wFace
-      );
-    };
-    const hna = blendN(na), hnb = blendN(nb), hnc = blendN(nc);
-
+  const occTris = [];
+  function pushOccTri(i0, i1, i2) {
+    const a = occVerts[i0], b = occVerts[i1], c = occVerts[i2];
     const cx = (a[0] + b[0] + c[0]) / 3;
     const cy = (a[1] + b[1] + c[1]) / 3;
     const cz = (a[2] + b[2] + c[2]) / 3;
-
-    const p0x = a[0] - cx, p0y = a[1] - cy, p0z = a[2] - cz;
-    const p1x = b[0] - cx, p1y = b[1] - cy, p1z = b[2] - cz;
-    const p2x = c[0] - cx, p2y = c[1] - cy, p2z = c[2] - cz;
-
-    const th = 0.052 + rand() * 0.048;
-    const taper = 0.84;
-    const q0x = p0x * taper - fnx * th, q0y = p0y * taper - fny * th, q0z = p0z * taper - fnz * th;
-    const q1x = p1x * taper - fnx * th, q1y = p1y * taper - fny * th, q1z = p1z * taper - fnz * th;
-    const q2x = p2x * taper - fnx * th, q2y = p2y * taper - fny * th, q2z = p2z * taper - fnz * th;
-
-    const sideNorm = (ax, ay, az, bx, by, bz, qx, qy, qz) => {
-      const ux = qx - ax, uy = qy - ay, uz = qz - az;
-      const vx = bx - ax, vy = by - ay, vz = bz - az;
-      return normalize3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-    };
-    const sn0 = sideNorm(p0x, p0y, p0z, p1x, p1y, p1z, q0x, q0y, q0z);
-    const sn1 = sideNorm(p1x, p1y, p1z, p2x, p2y, p2z, q1x, q1y, q1z);
-    const sn2 = sideNorm(p2x, p2y, p2z, p0x, p0y, p0z, q2x, q2y, q2z);
-
-    let baseOrder;
-    if (decayMode === 0) {
-      baseOrder = 1.0 - ((cx * ddx + (cy - (FLOOR_Y + 1.1)) * ddy + cz * ddz) * 0.36 + 0.5);
-    } else if (decayMode === 1) {
-      baseOrder = Math.hypot(cx - epiX, cy - epiY, cz - epiZ) / 2.4;
-    } else {
-      baseOrder = 1.0 - Math.min(1.0, Math.hypot(cx, (cy - (FLOOR_Y + 1.1)) * 0.85, cz) / 1.45);
+    occTris.push({
+      i: [i0, i1, i2],
+      cellId: posToCell(cx, cy, cz),
+      th: smoothThreshold(cx, cy, cz)
+    });
+  }
+  function emitOccQuad(c0, c1, c2, c3, flip) {
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return;
+    if (flip) { const tmp = c1; c1 = c3; c3 = tmp; }
+    pushOccTri(c0, c1, c2);
+    pushOccTri(c0, c2, c3);
+  }
+  const cAt = (x, y, z) => cellVert[(z * CN + y) * CN + x];
+  for (let z = 1; z < CN; z++) {
+    for (let y = 1; y < CN; y++) {
+      for (let x = 0; x < CN; x++) {
+        const v0 = coarseField[(z * CG + y) * CG + x];
+        const v1 = coarseField[(z * CG + y) * CG + (x + 1)];
+        if ((v0 < 0) !== (v1 < 0)) emitOccQuad(cAt(x, y - 1, z - 1), cAt(x, y, z - 1), cAt(x, y, z), cAt(x, y - 1, z), v0 >= 0);
+      }
     }
-    const order = Math.max(0.015, Math.min(0.99, baseOrder * 0.74 + rand() * 0.26));
+  }
+  for (let z = 1; z < CN; z++) {
+    for (let y = 0; y < CN; y++) {
+      for (let x = 1; x < CN; x++) {
+        const v0 = coarseField[(z * CG + y) * CG + x];
+        const v1 = coarseField[(z * CG + (y + 1)) * CG + x];
+        if ((v0 < 0) !== (v1 < 0)) emitOccQuad(cAt(x - 1, y, z - 1), cAt(x - 1, y, z), cAt(x, y, z), cAt(x, y, z - 1), v0 >= 0);
+      }
+    }
+  }
+  for (let z = 0; z < CN; z++) {
+    for (let y = 1; y < CN; y++) {
+      for (let x = 1; x < CN; x++) {
+        const v0 = coarseField[(z * CG + y) * CG + x];
+        const v1 = coarseField[((z + 1) * CG + y) * CG + x];
+        if ((v0 < 0) !== (v1 < 0)) emitOccQuad(cAt(x - 1, y - 1, z), cAt(x, y - 1, z), cAt(x, y, z), cAt(x - 1, y, z), v0 >= 0);
+      }
+    }
+  }
 
-    triangles.push({
-      lv: [p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z],
-      bv: [q0x, q0y, q0z, q1x, q1y, q1z, q2x, q2y, q2z],
-      ov: [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]],
-      vn: [hna[0], hna[1], hna[2], hnb[0], hnb[1], hnb[2], hnc[0], hnc[1], hnc[2]],
-      sn: [sn0[0], sn0[1], sn0[2], sn1[0], sn1[1], sn1[2], sn2[0], sn2[1], sn2[2]],
-      ao: [vAOs[i0], vAOs[i1], vAOs[i2]],
-      ox: cx, oy: cy, oz: cz,
-      px: cx, py: cy, pz: cz,
-      nx: fnx, ny: fny, nz: fnz,
-      th,
-      order,
-      erosion: 0,
-      creaked: false,
-      state: 0,
-      vx: 0, vy: 0, vz: 0,
-      rx: 0, ry: 0, rz: 0,
-      vrx: 0, vry: 0, vrz: 0,
-      bounces: 0
+  const occTriCount = occTris.length;
+  const occStaticData = new Float32Array(occTriCount * 3 * 6);
+  const occAliveData = new Float32Array(occTriCount * 3);
+  for (let t = 0; t < occTriCount; t++) {
+    const tr = occTris[t];
+    for (let k = 0; k < 3; k++) {
+      const p = occVerts[tr.i[k]];
+      const n = occNorms[tr.i[k]];
+      const o = (t * 3 + k) * 6;
+      occStaticData[o]     = p[0]; occStaticData[o + 1] = p[1]; occStaticData[o + 2] = p[2];
+      occStaticData[o + 3] = n[0]; occStaticData[o + 4] = n[1]; occStaticData[o + 5] = n[2];
+    }
+  }
+
+  const occStaticVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, occStaticVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, occStaticData, gl.STATIC_DRAW);
+
+  const occAliveVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, occAliveVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, occAliveData, gl.DYNAMIC_DRAW);
+
+  const STATIC_FLOATS = 12; // pos(3) + norm(3) + meta(3) + vibAxis(3)
+  const staticData = new Float32Array(bodyCount * STATIC_FLOATS);
+  const stateData = new Float32Array(bodyCount);
+
+  const ptCellIdx = new Uint16Array(bodyCount);
+  const ptThreshold = new Float32Array(bodyCount);
+  const ptSpeed = new Float32Array(bodyCount);
+
+  const cellSumX = new Float32Array(GRID_TOTAL);
+  const cellSumY = new Float32Array(GRID_TOTAL);
+  const cellSumZ = new Float32Array(GRID_TOTAL);
+  const cellSumNx = new Float32Array(GRID_TOTAL);
+  const cellSumNy = new Float32Array(GRID_TOTAL);
+  const cellSumNz = new Float32Array(GRID_TOTAL);
+  const cellMinY = new Float32Array(GRID_TOTAL).fill(Infinity);
+  const cellPtCount = new Uint32Array(GRID_TOTAL);
+  const cellIntactCount = new Uint32Array(GRID_TOTAL);
+
+  let intactCount = 0;
+
+  for (let i = 0; i < bodyCount; i++) {
+    const p3 = i * 3;
+    const x = tmpPos[p3] - centerX;
+    const y = tmpPos[p3 + 1] + shiftY;
+    const z = tmpPos[p3 + 2] - centerZ;
+    const nx = tmpNorm[p3], ny = tmpNorm[p3 + 1], nz = tmpNorm[p3 + 2];
+
+    const cIdx = posToCell(x, y, z);
+    ptCellIdx[i] = cIdx;
+    cellSumX[cIdx] += x; cellSumY[cIdx] += y; cellSumZ[cIdx] += z;
+    cellSumNx[cIdx] += nx; cellSumNy[cIdx] += ny; cellSumNz[cIdx] += nz;
+    if (y < cellMinY[cIdx]) cellMinY[cIdx] = y;
+    cellPtCount[cIdx]++;
+
+    const th = smoothThreshold(x, y, z) + (rand() - 0.5) * 0.08;
+    ptThreshold[i] = th;
+    ptSpeed[i] = 0.28 + rand() * 0.22;
+
+    const axisPick = rand();
+    let vx = nx, vy = ny, vz = nz;
+    if (axisPick < 0.34) { vx = 1; vy = 0; vz = 0; }
+    else if (axisPick < 0.62) { vx = 0; vy = 1; vz = 0; }
+    else if (axisPick < 0.82) { vx = 0; vy = 0; vz = 1; }
+
+    const off = i * STATIC_FLOATS;
+    staticData[off]      = x;
+    staticData[off + 1]  = y;
+    staticData[off + 2]  = z;
+    staticData[off + 3]  = nx;
+    staticData[off + 4]  = ny;
+    staticData[off + 5]  = nz;
+    staticData[off + 6]  = tmpAo[i];
+    staticData[off + 7]  = tmpCurv[i];
+    staticData[off + 8]  = rand();
+    staticData[off + 9]  = vx;
+    staticData[off + 10] = vy;
+    staticData[off + 11] = vz;
+
+    if (cellErosion[cIdx] >= th) {
+      stateData[i] = 1.0;
+    } else {
+      const diff = th - cellErosion[cIdx];
+      stateData[i] = diff < 0.16 ? -(1.0 - diff / 0.16) : 0.0;
+      intactCount++;
+      cellIntactCount[cIdx]++;
+    }
+  }
+
+  const activeCells = [];
+  const cellIdToActive = new Int32Array(GRID_TOTAL).fill(-1);
+  for (let c = 0; c < GRID_TOTAL; c++) {
+    const cnt = cellPtCount[c];
+    if (cnt === 0) continue;
+    const nx = cellSumNx[c], ny = cellSumNy[c], nz = cellSumNz[c];
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    const gx = c % GX;
+    const gy = Math.floor(c / GX) % GY;
+    const gz = Math.floor(c / (GX * GY));
+
+    const nbs = [];
+    const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+    for (let d = 0; d < 6; d++) {
+      const nx2 = gx + dirs[d][0], ny2 = gy + dirs[d][1], nz2 = gz + dirs[d][2];
+      if (nx2 >= 0 && nx2 < GX && ny2 >= 0 && ny2 < GY && nz2 >= 0 && nz2 < GZ) {
+        const nid = (nz2 * GY + ny2) * GX + nx2;
+        if (cellPtCount[nid] > 0) nbs.push(nid);
+      }
+    }
+
+    cellIdToActive[c] = activeCells.length;
+    activeCells.push({
+      id: c,
+      x: cellSumX[c] / cnt,
+      y: cellSumY[c] / cnt,
+      z: cellSumZ[c] / cnt,
+      nx: nx / nl, ny: ny / nl, nz: nz / nl,
+      grounded: cellMinY[c] <= FLOOR_Y + 0.26,
+      nbs
     });
   }
 
-  function emitQuad(c0, c1, c2, c3, flip) {
-    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return;
-    if (flip) { const tmp = c1; c1 = c3; c3 = tmp; }
-    const p0 = verts[c0], p1 = verts[c1], p2 = verts[c2], p3 = verts[c3];
-    const d02 = (p0[0] - p2[0]) ** 2 + (p0[1] - p2[1]) ** 2 + (p0[2] - p2[2]) ** 2;
-    const d13 = (p1[0] - p3[0]) ** 2 + (p1[1] - p3[1]) ** 2 + (p1[2] - p3[2]) ** 2;
-    if (d02 <= d13) {
-      pushTriangle(c0, c1, c2);
-      pushTriangle(c0, c2, c3);
+  let hasGroundCell = false;
+  for (let i = 0; i < activeCells.length; i++) {
+    if (activeCells[i].grounded) { hasGroundCell = true; break; }
+  }
+  if (!hasGroundCell && activeCells.length > 0) {
+    const byY = activeCells.slice().sort((a, b) => a.y - b.y);
+    for (let i = 0; i < Math.min(6, byY.length); i++) byY[i].grounded = true;
+  }
+
+  const cellSupported = new Uint8Array(GRID_TOTAL);
+  const bfsQueue = new Int32Array(activeCells.length);
+
+  function updateCellSupport() {
+    cellSupported.fill(0);
+    let head = 0, tail = 0;
+    for (let i = 0; i < activeCells.length; i++) {
+      const ac = activeCells[i];
+      if (ac.grounded && cellIntactCount[ac.id] > 0) {
+        cellSupported[ac.id] = 1;
+        bfsQueue[tail++] = ac.id;
+      }
+    }
+    while (head < tail) {
+      const cid = bfsQueue[head++];
+      const ac = activeCells[cellIdToActive[cid]];
+      const nbs = ac.nbs;
+      for (let k = 0; k < nbs.length; k++) {
+        const nid = nbs[k];
+        if (!cellSupported[nid] && cellIntactCount[nid] > 0) {
+          cellSupported[nid] = 1;
+          bfsQueue[tail++] = nid;
+        }
+      }
+    }
+  }
+  updateCellSupport();
+
+  let isDead = intactCount === 0;
+  if (isDead) {
+    if (!diedAt) diedAt = createdAt;
+    audioBtn.style.display = 'none';
+  }
+
+  function updateStamp() {
+    if (isDead && diedAt) {
+      stampEl.textContent = `${createdAt}–${diedAt} / ${seedHex}`;
     } else {
-      pushTriangle(c0, c1, c3);
-      pushTriangle(c1, c2, c3);
+      stampEl.textContent = `${createdAt} / ${seedHex} / ${bodyCount.toLocaleString('en-US')}`;
     }
   }
+  updateStamp();
+  persistState();
 
-  const cAt = (x, y, z) => cellVert[(z * N + y) * N + x];
-
-  for (let z = 1; z < N; z++) {
-    for (let y = 1; y < N; y++) {
-      for (let x = 0; x < N; x++) {
-        const v0 = field[(z * G + y) * G + x];
-        const v1 = field[(z * G + y) * G + (x + 1)];
-        if ((v0 < 0) !== (v1 < 0)) {
-          emitQuad(cAt(x, y - 1, z - 1), cAt(x, y, z - 1), cAt(x, y, z), cAt(x, y - 1, z), v0 >= 0);
-        }
-      }
+  let prevOccAliveCount = -1;
+  function syncOccluder() {
+    let aliveCount = 0;
+    for (let t = 0; t < occTriCount; t++) {
+      const tr = occTris[t];
+      const alive = cellErosion[tr.cellId] < tr.th ? 1.0 : 0.0;
+      if (alive > 0.5) aliveCount++;
+      const o = t * 3;
+      occAliveData[o] = alive;
+      occAliveData[o + 1] = alive;
+      occAliveData[o + 2] = alive;
+    }
+    if (aliveCount !== prevOccAliveCount) {
+      prevOccAliveCount = aliveCount;
+      gl.bindBuffer(gl.ARRAY_BUFFER, occAliveVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, occAliveData);
     }
   }
-  for (let z = 1; z < N; z++) {
-    for (let y = 0; y < N; y++) {
-      for (let x = 1; x < N; x++) {
-        const v0 = field[(z * G + y) * G + x];
-        const v1 = field[(z * G + (y + 1)) * G + x];
-        if ((v0 < 0) !== (v1 < 0)) {
-          emitQuad(cAt(x - 1, y, z - 1), cAt(x - 1, y, z), cAt(x, y, z), cAt(x, y, z - 1), v0 >= 0);
-        }
-      }
-    }
-  }
-  for (let z = 0; z < N; z++) {
-    for (let y = 1; y < N; y++) {
-      for (let x = 1; x < N; x++) {
-        const v0 = field[(z * G + y) * G + x];
-        const v1 = field[((z + 1) * G + y) * G + x];
-        if ((v0 < 0) !== (v1 < 0)) {
-          emitQuad(cAt(x - 1, y - 1, z), cAt(x, y - 1, z), cAt(x, y, z), cAt(x - 1, y, z), v0 >= 0);
-        }
-      }
-    }
-  }
+  syncOccluder();
 
-  // =========================================================================
-  // 7. 3層VBO構成（本体表面 ／ 亀裂・崩落中の立体石片 ／ 床に堆積した静的瓦礫）
-  // =========================================================================
-  const triCount = triangles.length;
-  const FLOATS_PER_VERT = 12;
-  const STRIDE = FLOATS_PER_VERT * 4;
-  const PRISM_VERTS = 24;
+  const staticVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, staticVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, staticData, gl.STATIC_DRAW);
 
-  const intactData = new Float32Array(triCount * 3 * FLOATS_PER_VERT);
-  const intactVbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, intactVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, intactData, gl.DYNAMIC_DRAW);
+  const stateVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, stateVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, stateData, gl.DYNAMIC_DRAW);
 
-  const dynData = new Float32Array(triCount * PRISM_VERTS * FLOATS_PER_VERT);
-  const dynVbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, dynData.byteLength, gl.DYNAMIC_DRAW);
+  // -------------------------------------------------------------------------
+  // 6. Camera framing and pointer interaction
+  // -------------------------------------------------------------------------
+  const FOV_RAD = 34 * Math.PI / 180;
+  const TAN_HALF_V = Math.tan(FOV_RAD * 0.5);
 
-  const settledVbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, settledVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, triCount * PRISM_VERTS * FLOATS_PER_VERT * 4, gl.STATIC_DRAW);
-
-  const shardScratch = new Float32Array(PRISM_VERTS * FLOATS_PER_VERT);
-  let settledCount = 0;
-  let intactCount = triCount;
-
-  const HM = 48;
-  const HM_RANGE = 3.2;
-  const heightMap = new Float32Array(HM * HM);
-
-  function sampleFloorHeight(x, z) {
-    const gx = Math.floor(((x + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
-    const gz = Math.floor(((z + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
-    if (gx < 0 || gx >= HM || gz < 0 || gz >= HM) return 0;
-    return heightMap[gz * HM + gx];
-  }
-
-  function depositFloorHeight(x, z, amount) {
-    const gx = Math.floor(((x + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
-    const gz = Math.floor(((z + HM_RANGE) / (HM_RANGE * 2)) * (HM - 1));
-    if (gx < 1 || gx >= HM - 1 || gz < 1 || gz >= HM - 1) return;
-    const idx = gz * HM + gx;
-    heightMap[idx] = Math.min(0.62, heightMap[idx] + amount);
-    const side = amount * 0.42;
-    heightMap[idx - 1] = Math.min(0.62, heightMap[idx - 1] + side);
-    heightMap[idx + 1] = Math.min(0.62, heightMap[idx + 1] + side);
-    heightMap[idx - HM] = Math.min(0.62, heightMap[idx - HM] + side);
-    heightMap[idx + HM] = Math.min(0.62, heightMap[idx + HM] + side);
-  }
-
-  function rotateVec3(x, y, z, rx, ry, rz) {
-    const cx = Math.cos(rx), sx = Math.sin(rx);
-    const cy = Math.cos(ry), sy = Math.sin(ry);
-    const cz = Math.cos(rz), sz = Math.sin(rz);
-    const y1 = y * cx - z * sx;
-    const z1 = y * sx + z * cx;
-    const x2 = x * cy + z1 * sy;
-    const z2 = -x * sy + z1 * cy;
-    return [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2];
-  }
-
-  // 回転状態の石片6頂点から最下端のローカルY座標を取得（床めり込み防止）
-  function getShardLowestY(tri) {
-    const lv = tri.lv, bv = tri.bv;
-    let minY = Infinity;
-    const check = (x, y, z) => {
-      const p = rotateVec3(x, y, z, tri.rx, tri.ry, tri.rz);
-      if (p[1] < minY) minY = p[1];
-    };
-    check(lv[0], lv[1], lv[2]);
-    check(lv[3], lv[4], lv[5]);
-    check(lv[6], lv[7], lv[8]);
-    check(bv[0], bv[1], bv[2]);
-    check(bv[3], bv[4], bv[5]);
-    check(bv[6], bv[7], bv[8]);
-    return minY;
-  }
-
-  function writePrismToBuffer(buf, offset, tri, crackAmt) {
-    let ptr = offset;
-    const rx = tri.rx, ry = tri.ry, rz = tri.rz;
-    const px = tri.px, py = tri.py, pz = tri.pz;
-    const lv = tri.lv, bv = tri.bv, ov = tri.ov, vn = tri.vn, sn = tri.sn, ao = tri.ao;
-    const hasRot = (rx !== 0 || ry !== 0 || rz !== 0);
-
-    const xform = (x, y, z) => hasRot ? rotateVec3(x, y, z, rx, ry, rz) : [x, y, z];
-
-    const fp0 = xform(lv[0], lv[1], lv[2]);
-    const fp1 = xform(lv[3], lv[4], lv[5]);
-    const fp2 = xform(lv[6], lv[7], lv[8]);
-
-    const bp0 = xform(bv[0], bv[1], bv[2]);
-    const bp1 = xform(bv[3], bv[4], bv[5]);
-    const bp2 = xform(bv[6], bv[7], bv[8]);
-
-    const fn0 = xform(vn[0], vn[1], vn[2]);
-    const fn1 = xform(vn[3], vn[4], vn[5]);
-    const fn2 = xform(vn[6], vn[7], vn[8]);
-    const bn  = xform(-tri.nx, -tri.ny, -tri.nz);
-
-    const s0 = xform(sn[0], sn[1], sn[2]);
-    const s1 = xform(sn[3], sn[4], sn[5]);
-    const s2 = xform(sn[6], sn[7], sn[8]);
-
-    const putV = (p, n, oIdx, aoV, crack, fType) => {
-      buf[ptr++] = px + p[0];
-      buf[ptr++] = py + p[1];
-      buf[ptr++] = pz + p[2];
-      buf[ptr++] = n[0];
-      buf[ptr++] = n[1];
-      buf[ptr++] = n[2];
-      buf[ptr++] = ov[oIdx];
-      buf[ptr++] = ov[oIdx + 1];
-      buf[ptr++] = ov[oIdx + 2];
-      buf[ptr++] = aoV;
-      buf[ptr++] = crack;
-      buf[ptr++] = fType;
-    };
-
-    const avgAo = (ao[0] + ao[1] + ao[2]) / 3;
-
-    putV(fp0, fn0, 0, ao[0], crackAmt, 0.0);
-    putV(fp1, fn1, 3, ao[1], crackAmt, 0.0);
-    putV(fp2, fn2, 6, ao[2], crackAmt, 0.0);
-
-    putV(bp0, bn, 0, avgAo * 0.85, crackAmt, 1.0);
-    putV(bp2, bn, 6, avgAo * 0.85, crackAmt, 1.0);
-    putV(bp1, bn, 3, avgAo * 0.85, crackAmt, 1.0);
-
-    putV(fp0, s0, 0, avgAo, crackAmt, 1.0);
-    putV(bp0, s0, 0, avgAo * 0.8, crackAmt, 1.0);
-    putV(bp1, s0, 3, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp0, s0, 0, avgAo, crackAmt, 1.0);
-    putV(bp1, s0, 3, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp1, s0, 3, avgAo, crackAmt, 1.0);
-
-    putV(fp1, s1, 3, avgAo, crackAmt, 1.0);
-    putV(bp1, s1, 3, avgAo * 0.8, crackAmt, 1.0);
-    putV(bp2, s1, 6, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp1, s1, 3, avgAo, crackAmt, 1.0);
-    putV(bp2, s1, 6, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp2, s1, 6, avgAo, crackAmt, 1.0);
-
-    putV(fp2, s2, 6, avgAo, crackAmt, 1.0);
-    putV(bp2, s2, 6, avgAo * 0.8, crackAmt, 1.0);
-    putV(bp0, s2, 0, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp2, s2, 6, avgAo, crackAmt, 1.0);
-    putV(bp0, s2, 0, avgAo * 0.8, crackAmt, 1.0);
-    putV(fp0, s2, 0, avgAo, crackAmt, 1.0);
-
-    return ptr;
-  }
-
-  function settleShardPermanently(tri) {
-    tri.state = 3;
-    const lowestOff = getShardLowestY(tri);
-    const minCenterY = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.002;
-    if (tri.py < minCenterY) tri.py = minCenterY;
-    depositFloorHeight(tri.px, tri.pz, 0.011);
-    writePrismToBuffer(shardScratch, 0, tri, 0.08);
-    gl.bindBuffer(gl.ARRAY_BUFFER, settledVbo);
-    gl.bufferSubData(gl.ARRAY_BUFFER, settledCount * PRISM_VERTS * FLOATS_PER_VERT * 4, shardScratch);
-    settledCount++;
-  }
-
-  // 反復閲覧による事前摩耗を床へ配置
-  if (wear > 0) {
-    for (let i = 0; i < triCount; i++) {
-      const tri = triangles[i];
-      if (isTerminalVisit || tri.order < wear) {
-        intactCount--;
-        const fallH = Math.max(0.15, tri.oy - FLOOR_Y);
-        const scatter = (0.14 + fallH * 0.34) * (0.45 + rand() * 0.9);
-        const ang = Math.atan2(tri.oz, tri.ox) + (rand() - 0.5) * 1.1;
-        tri.px = tri.ox * (0.72 + rand() * 0.35) + Math.cos(ang) * scatter;
-        tri.pz = tri.oz * (0.72 + rand() * 0.35) + Math.sin(ang) * scatter;
-        tri.rx = range(-Math.PI, Math.PI);
-        tri.ry = range(-Math.PI, Math.PI);
-        tri.rz = range(-Math.PI, Math.PI);
-        const lowestOff = getShardLowestY(tri);
-        tri.py = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.003;
-        settleShardPermanently(tri);
-      }
-    }
-  }
-
-  // =========================================================================
-  // 8. 行列・カメラ・インタラクション（修正済みオービット行列）
-  // =========================================================================
   function makePerspective(fovRad, aspect, near, far) {
     const f = 1.0 / Math.tan(fovRad * 0.5);
     const nf = 1.0 / (near - far);
@@ -1458,8 +1325,6 @@
     ]);
   }
 
-  // T(0, 0, -dist) * Rx(+rotX) * Ry(rotY) * T(0, -targetY, 0)
-  // rotX > 0 でカメラが上から見下ろす（y_cam = targetY + dist * sin(rotX)）
   function makeModelView(rotX, rotY, dist, targetY) {
     const cx = Math.cos(rotX), sx = Math.sin(rotX);
     const cy = Math.cos(rotY), sy = Math.sin(rotY);
@@ -1471,8 +1336,7 @@
     ]);
   }
 
-  function multiplyMat4(a, b) {
-    const out = new Float32Array(16);
+  function multiplyMat4(a, b, out) {
     for (let c = 0; c < 4; c++) {
       for (let r = 0; r < 4; r++) {
         out[c * 4 + r] =
@@ -1485,47 +1349,61 @@
     return out;
   }
 
-  function worldToPan(x, y, z) {
-    const vx = mvMat[0] * x + mvMat[4] * y + mvMat[8] * z + mvMat[12];
-    return Math.max(-0.85, Math.min(0.85, vx * 0.52));
-  }
-
   let projMat = new Float32Array(16);
   let mvMat = new Float32Array(16);
+  const mvpMat = new Float32Array(16);
+
   let viewAspect = 1;
-  let camDist = 5.1;
+  let baseCamDist = 6.5;
+  let camDist = 6.5;
   let userZoomOffset = 0;
-  let targetY = isTerminalVisit ? FLOOR_Y + 0.25 : FLOOR_Y + 1.05;
+  let currentDpr = 1;
+  const initialTargetY = FLOOR_Y + sculptHeight * 0.5;
+  let targetY = isDead ? FLOOR_Y + 0.28 : initialTargetY;
 
   function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    currentDpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+    canvas.width = Math.round(w * currentDpr);
+    canvas.height = Math.round(h * currentDpr);
     gl.viewport(0, 0, canvas.width, canvas.height);
+
     viewAspect = w / h;
-    const baseDist = viewAspect < 1.0 ? Math.min(7.4, 5.1 / Math.max(viewAspect, 0.54)) : 4.9;
-    camDist = Math.max(2.7, Math.min(9.5, baseDist + userZoomOffset));
-    projMat = makePerspective(36 * Math.PI / 180, viewAspect, 0.1, 45.0);
+
+    const halfH = sculptHeight * 0.5;
+    const tanHalfH = TAN_HALF_V * viewAspect;
+    const distV = halfH / (TAN_HALF_V * 0.66) + sculptRadius * 0.95;
+    const distH = sculptRadius / (tanHalfH * 0.52) + sculptRadius * 0.85;
+    baseCamDist = Math.max(distV, distH);
+
+    const minDist = Math.max(2.0, sculptRadius * 1.65);
+    const maxDist = baseCamDist * 1.8;
+    camDist = Math.max(minDist, Math.min(maxDist, baseCamDist + userZoomOffset));
+    projMat = makePerspective(FOV_RAD, viewAspect, 0.1, 60.0);
   }
   window.addEventListener('resize', resize);
   resize();
 
-  let rotY = range(-0.85, 0.85) + (rand() < 0.5 ? 0 : Math.PI);
-  let rotX = isTerminalVisit ? 0.44 : range(0.14, 0.26);
-  let velRotY = isTerminalVisit ? 0.0005 : 0.0013;
-  let velRotX = 0;
+  function clampRotX(rx) {
+    const minCamY = FLOOR_Y + 0.30;
+    const sinMin = Math.max(-0.85, Math.min(0.85, (minCamY - targetY) / Math.max(1.2, camDist)));
+    return Math.max(Math.asin(sinMin), Math.min(1.22, rx));
+  }
 
-  let decayProgress = wear;
-  let gazeLoad = 0;
-  let elapsedVisible = 0;
-  let lastTime = performance.now();
-  let isDead = isTerminalVisit;
+  let rotY = range(-0.55, 0.55) + (rand() < 0.5 ? 0 : Math.PI);
+  let rotX = isDead ? 0.34 : range(0.04, 0.12);
+  let velRotY = isDead ? 0 : 0.00065;
+  let velRotX = 0;
 
   let gazeNdcX = 0;
   let gazeNdcY = 0;
+  let interactionLoad = 0;
   let isHoldingGaze = false;
+  let elapsedVisible = 0;
+  let lastTime = performance.now();
+  let lastPersistAt = performance.now();
+  let lastSupportAt = 0;
 
   const activePointers = new Map();
   let prevPinchDist = 0;
@@ -1552,7 +1430,7 @@
     gazeNdcY = 1 - (e.clientY / window.innerHeight) * 2;
 
     if (!activePointers.has(e.pointerId)) {
-      gazeLoad = Math.min(8, gazeLoad + 0.025);
+      interactionLoad = Math.min(8, interactionLoad + 0.035);
       return;
     }
     const prev = activePointers.get(e.pointerId);
@@ -1563,19 +1441,18 @@
     if (activePointers.size === 1) {
       movedDist += Math.hypot(dx, dy);
       if (movedDist > 6) isHoldingGaze = false;
-      rotY += dx * 0.0065;
-      // 常に床面より上の視点に保つ（0.04〜1.22 rad）
-      rotX = Math.max(0.04, Math.min(1.22, rotX + dy * 0.0065));
-      velRotY = dx * 0.0018;
-      velRotX = dy * 0.0012;
-      gazeLoad = Math.min(8, gazeLoad + 0.12);
+      rotY += dx * 0.006;
+      rotX = clampRotX(rotX + dy * 0.006);
+      velRotY = dx * 0.0015;
+      velRotX = dy * 0.0010;
+      interactionLoad = Math.min(8, interactionLoad + 0.22);
     } else if (activePointers.size === 2) {
       const pts = Array.from(activePointers.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       if (prevPinchDist > 0) {
-        userZoomOffset = Math.max(-2.1, Math.min(3.2, userZoomOffset - (dist - prevPinchDist) * 0.008));
+        userZoomOffset = Math.max(-(baseCamDist - 2.0), Math.min(baseCamDist * 0.8, userZoomOffset - (dist - prevPinchDist) * 0.01));
         resize();
-        gazeLoad = Math.min(8, gazeLoad + 0.25);
+        interactionLoad = Math.min(8, interactionLoad + 0.38);
       }
       prevPinchDist = dist;
     }
@@ -1591,276 +1468,309 @@
 
   canvas.addEventListener('wheel', (e) => {
     SoundEngine.unlockFromGesture();
-    userZoomOffset = Math.max(-2.1, Math.min(3.2, userZoomOffset + e.deltaY * 0.0022));
+    userZoomOffset = Math.max(-(baseCamDist - 2.0), Math.min(baseCamDist * 0.8, userZoomOffset + e.deltaY * 0.0028));
     resize();
-    gazeLoad = Math.min(8, gazeLoad + 0.3);
+    interactionLoad = Math.min(8, interactionLoad + 0.45);
   }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      persistState();
       SoundEngine.setPaused(true);
     } else {
       lastTime = performance.now();
       SoundEngine.setPaused(false);
     }
   });
+  window.addEventListener('pagehide', persistState);
 
-  function detachTriangle(tri, impulseScale) {
-    if (tri.state !== 0) return;
-    tri.state = 1;
-    intactCount--;
-    const outSpeed = (0.14 + rand() * 0.28) * impulseScale;
-    tri.vx = tri.nx * outSpeed + (rand() - 0.5) * 0.12 * impulseScale;
-    tri.vy = tri.ny * outSpeed + (0.04 + rand() * 0.12) * impulseScale;
-    tri.vz = tri.nz * outSpeed + (rand() - 0.5) * 0.12 * impulseScale;
-    tri.vrx = (rand() - 0.5) * 3.2 * impulseScale;
-    tri.vry = (rand() - 0.5) * 3.2 * impulseScale;
-    tri.vrz = (rand() - 0.5) * 3.2 * impulseScale;
-  }
-
-  function bindStoneVbo(vbo) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, STRIDE, 3 * 4);
-    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, STRIDE, 6 * 4);
-    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, STRIDE, 9 * 4);
-    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, STRIDE, 10 * 4);
-    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, STRIDE, 11 * 4);
-  }
-
+  gl.clearColor(BG_R, BG_G, BG_B, 1.0);
   gl.enable(gl.DEPTH_TEST);
   gl.cullFace(gl.BACK);
-  gl.clearColor(BG_R, BG_G, BG_B, 1.0);
 
-  // =========================================================================
-  // 9. メインループ
-  // =========================================================================
+  // -------------------------------------------------------------------------
+  // 7. Main loop
+  // -------------------------------------------------------------------------
+  let hasMovingPoints = false;
+
   function updateAndRender(nowTime) {
     requestAnimationFrame(updateAndRender);
     if (document.hidden) return;
 
-    const dt = Math.min(0.05, Math.max(0.001, (nowTime - lastTime) * 0.001));
+    const dt = Math.min(0.25, Math.max(0.001, (nowTime - lastTime) * 0.001));
     lastTime = nowTime;
     elapsedVisible += dt;
 
+    // Opening coalescence curve (smoothstep 0 -> 1)
+    const rawCoal = isDead ? 1.0 : Math.min(1.0, elapsedVisible / COALESCE_DURATION);
+    const coalesce = rawCoal * rawCoal * (3.0 - 2.0 * rawCoal);
+
     if (activePointers.size === 0) {
       rotY += velRotY;
-      rotX = Math.max(0.04, Math.min(1.22, rotX + velRotX));
-      const baseSpin = isDead ? 0.00045 : 0.0013;
-      velRotY += (baseSpin - velRotY) * 0.03;
-      velRotX *= 0.92;
+      if (isDead && rotX < 0.30) {
+        rotX += (0.30 - rotX) * Math.min(1, dt * 0.45);
+      }
+      rotX = clampRotX(rotX + velRotX);
+      const baseSpin = isDead ? 0.0 : 0.00065;
+      velRotY += (baseSpin - velRotY) * Math.min(1, dt * (isDead ? 2.4 : 1.8));
+      velRotX *= Math.pow(0.08, dt);
+    } else {
+      rotX = clampRotX(rotX);
     }
 
-    const massRatio = intactCount / triCount;
-    const rubbleRatio = settledCount / triCount;
-    const desiredTargetY = FLOOR_Y + 0.26 + massRatio * 0.80;
-    targetY += (desiredTargetY - targetY) * 0.015;
+    const desiredTargetY = isDead ? FLOOR_Y + 0.28 : initialTargetY;
+    targetY += (desiredTargetY - targetY) * Math.min(1, dt * 0.9);
 
     mvMat = makeModelView(rotX, rotY, camDist, targetY);
-    const mvp = multiplyMat4(projMat, mvMat);
+    multiplyMat4(projMat, mvMat, mvpMat);
 
-    const proximityBoost = Math.max(0, (4.8 - camDist) * 0.35);
-    const activeErosion = !isDead && elapsedVisible > 2.5;
+    const intactRatioBefore = intactCount / Math.max(1, bodyCount);
+    // Nonlinear temporal arc:
+    // - Critical cascade below 45% integrity
+    // - Fragile endgame linger below 6% integrity
+    const cascadeMul = intactRatioBefore < 0.45 && intactRatioBefore >= 0.06
+      ? (1.0 + (0.45 - intactRatioBefore) * 1.4)
+      : 1.0;
+    const lingerScale = intactRatioBefore < 0.06
+      ? (0.20 + (intactRatioBefore / 0.06) * 0.80)
+      : 1.0;
+    const temporalMul = cascadeMul * lingerScale;
+
+    const minDist = Math.max(2.0, sculptRadius * 1.65);
+    const zoomProximity = Math.max(0, (baseCamDist - camDist) / Math.max(1.0, baseCamDist - minDist));
+    const activeErosion = !isDead && elapsedVisible > STILL_DURATION;
+    let stateChanged = false;
+
     if (activeErosion) {
-      const rate = 0.0030 + gazeLoad * 0.0009 + proximityBoost * 0.0022 + (isHoldingGaze ? 0.0025 : 0);
-      decayProgress += dt * rate;
-      gazeLoad = Math.max(0, gazeLoad - dt * 1.0);
-    }
+      // Minimal passive drift while untouched; sharp response to viewer intervention
+      const baseline = dt * (0.00022 + interactionLoad * 0.0014 + zoomProximity * 0.0062) * temporalMul;
+      interactionLoad = Math.max(0, interactionLoad - dt * 1.05);
 
-    let intactPtr = 0;
-    let dynPtr = 0;
-    let fallingCount = 0;
-    let newlyDetached = 0;
-    let detachedPanSum = 0;
-    let creakTriggered = false;
-    let creakPan = 0;
+      const gazeR = isHoldingGaze ? 0.28 : 0.36;
+      const gazeR2 = gazeR * gazeR;
 
-    const quantizeStrength = Math.max(0, Math.min(0.042, (decayProgress - 0.03) * 0.05));
-    const gazeRadius = isHoldingGaze ? 0.24 : 0.34;
-    const gazeRadiusSq = gazeRadius * gazeRadius;
-
-    for (let i = 0; i < triCount; i++) {
-      const tri = triangles[i];
-      if (tri.state === 3) continue;
-
-      if (tri.state === 0) {
-        if (activeErosion) {
-          const vnz = mvMat[2] * tri.nx + mvMat[6] * tri.ny + mvMat[10] * tri.nz;
-          if (vnz > 0.2) {
-            const frontWeight = vnz * (0.0014 + proximityBoost * 0.0032);
-            tri.erosion += dt * frontWeight;
-
-            const cx = mvp[0] * tri.ox + mvp[4] * tri.oy + mvp[8] * tri.oz + mvp[12];
-            const cy = mvp[1] * tri.ox + mvp[5] * tri.oy + mvp[9] * tri.oz + mvp[13];
-            const cw = mvp[3] * tri.ox + mvp[7] * tri.oy + mvp[11] * tri.oz + mvp[15];
-            if (cw > 0.01) {
-              const sx = cx / cw;
-              const sy = cy / cw;
-              const adx = (sx - gazeNdcX) * Math.min(viewAspect, 1.8);
-              const ady = sy - gazeNdcY;
-              const d2 = adx * adx + ady * ady;
-              if (d2 < gazeRadiusSq) {
-                const focus = 1.0 - Math.sqrt(d2) / gazeRadius;
-                const focusMul = isHoldingGaze ? 0.095 : (0.014 + proximityBoost * 0.025);
-                tri.erosion += dt * focus * focusMul;
-              }
-            }
-          }
-        }
-
-        const localProgress = decayProgress + tri.erosion;
-
-        if (activeErosion && localProgress >= tri.order) {
-          detachTriangle(tri, 0.85);
-          newlyDetached++;
-          detachedPanSum += worldToPan(tri.px, tri.py, tri.pz);
-          fallingCount++;
-          dynPtr = writePrismToBuffer(dynData, dynPtr, tri, 0.65);
+      for (let c = 0; c < activeCells.length; c++) {
+        const cell = activeCells[c];
+        const cid = cell.id;
+        let e = cellErosion[cid];
+        if (e >= 1.28) {
+          cellErosionTmp[cid] = e;
           continue;
         }
 
-        const stress = Math.max(0, Math.min(1.0, 1.0 - (tri.order - localProgress) * 5.8));
-        if (stress > 0.62 && !tri.creaked && activeErosion) {
-          tri.creaked = true;
-          creakTriggered = true;
-          creakPan = worldToPan(tri.ox, tri.oy, tri.oz);
+        let delta = baseline;
+
+        if (!cellSupported[cid]) {
+          delta += dt * 0.28 * lingerScale;
         }
 
-        const crackPush = stress * stress * 0.048;
-        let px = tri.ox + tri.nx * crackPush;
-        let py = tri.oy + tri.ny * crackPush;
-        let pz = tri.oz + tri.nz * crackPush;
+        const vnz = mvMat[2] * cell.nx + mvMat[6] * cell.ny + mvMat[10] * cell.nz;
+        if (vnz > 0.14) {
+          delta += dt * vnz * (0.00065 + interactionLoad * 0.0034 + zoomProximity * 0.036) * temporalMul;
 
-        if (quantizeStrength > 0.002 && stress > 0.08) {
-          const q = quantizeStrength * (0.25 + stress * 0.85);
-          px = Math.round(px / q) * q;
-          py = Math.round(py / q) * q;
-          pz = Math.round(pz / q) * q;
-        }
-        tri.px = px;
-        tri.py = py;
-        tri.pz = pz;
-
-        if (stress > 0.36) {
-          dynPtr = writePrismToBuffer(dynData, dynPtr, tri, stress);
-        } else {
-          const lv = tri.lv, vn = tri.vn, ov = tri.ov, ao = tri.ao;
-          for (let v = 0; v < 3; v++) {
-            const vi = v * 3;
-            intactData[intactPtr++] = px + lv[vi];
-            intactData[intactPtr++] = py + lv[vi + 1];
-            intactData[intactPtr++] = pz + lv[vi + 2];
-            intactData[intactPtr++] = vn[vi];
-            intactData[intactPtr++] = vn[vi + 1];
-            intactData[intactPtr++] = vn[vi + 2];
-            intactData[intactPtr++] = ov[vi];
-            intactData[intactPtr++] = ov[vi + 1];
-            intactData[intactPtr++] = ov[vi + 2];
-            intactData[intactPtr++] = ao[v];
-            intactData[intactPtr++] = stress;
-            intactData[intactPtr++] = 0.0;
-          }
-        }
-      } else if (tri.state === 1) {
-        fallingCount++;
-        tri.vy -= 4.2 * dt;
-        tri.vx *= (1.0 - 0.18 * dt);
-        tri.vz *= (1.0 - 0.18 * dt);
-
-        tri.px += tri.vx * dt;
-        tri.py += tri.vy * dt;
-        tri.pz += tri.vz * dt;
-
-        tri.rx += tri.vrx * dt;
-        tri.ry += tri.vry * dt;
-        tri.rz += tri.vrz * dt;
-
-        // 回転時の最下端頂点を基準に床・瓦礫へ衝突判定
-        const lowestOff = getShardLowestY(tri);
-        const groundY = FLOOR_Y + sampleFloorHeight(tri.px, tri.pz) - lowestOff + 0.002;
-        if (tri.py <= groundY) {
-          tri.py = groundY;
-          const impactSpeed = Math.abs(tri.vy);
-          const pan = worldToPan(tri.px, tri.py, tri.pz);
-
-          if (impactSpeed > 0.32 && tri.bounces < 3) {
-            SoundEngine.playBounce(pan, impactSpeed, tri.bounces);
-            tri.vy = impactSpeed * (0.20 + rand() * 0.14);
-            tri.vx = tri.vx * 0.58 + (rand() - 0.5) * 0.24;
-            tri.vz = tri.vz * 0.58 + (rand() - 0.5) * 0.24;
-            tri.vrx *= 0.6;
-            tri.vry *= 0.6;
-            tri.vrz *= 0.6;
-            tri.bounces++;
-          } else {
-            if (impactSpeed > 0.12) {
-              SoundEngine.playBounce(pan, impactSpeed, tri.bounces);
+          const cx = mvpMat[0] * cell.x + mvpMat[4] * cell.y + mvpMat[8] * cell.z + mvpMat[12];
+          const cy = mvpMat[1] * cell.x + mvpMat[5] * cell.y + mvpMat[9] * cell.z + mvpMat[13];
+          const cw = mvpMat[3] * cell.x + mvpMat[7] * cell.y + mvpMat[11] * cell.z + mvpMat[15];
+          if (cw > 0.05) {
+            const sx = cx / cw, sy = cy / cw;
+            const adx = (sx - gazeNdcX) * Math.min(viewAspect, 1.8);
+            const ady = sy - gazeNdcY;
+            const d2 = adx * adx + ady * ady;
+            if (d2 < gazeR2) {
+              const focus = 1.0 - Math.sqrt(d2) / gazeR;
+              const focusRate = (isHoldingGaze ? 0.145 : 0.012) + zoomProximity * 0.088;
+              delta += dt * focus * focusRate * temporalMul;
             }
-            settleShardPermanently(tri);
-            continue;
           }
         }
 
-        dynPtr = writePrismToBuffer(dynData, dynPtr, tri, 0.25);
+        const nbs = cell.nbs;
+        if (nbs.length > 0) {
+          let nbSum = 0;
+          for (let k = 0; k < nbs.length; k++) nbSum += cellErosion[nbs[k]];
+          const nbAvg = nbSum / nbs.length;
+          if (nbAvg > e) {
+            delta += (nbAvg - e) * Math.min(0.28, dt * 0.48 * lingerScale);
+          }
+        }
+
+        cellErosionTmp[cid] = Math.min(1.32, e + delta);
+      }
+
+      for (let c = 0; c < activeCells.length; c++) {
+        const cid = activeCells[c].id;
+        cellErosion[cid] = cellErosionTmp[cid];
       }
     }
 
-    if (creakTriggered) {
-      SoundEngine.playCreak(creakPan, 0.55);
-    }
-    if (newlyDetached > 0) {
-      SoundEngine.playDetach(detachedPanSum / newlyDetached, Math.min(1.0, 0.25 + newlyDetached * 0.15));
-    }
-    if (intactCount === 0 && fallingCount === 0) {
-      isDead = true;
+    if (activeErosion || hasMovingPoints) {
+      let newlyShed = 0;
+      let shedPanSum = 0;
+      let heightSum = 0;
+      let anyMoving = false;
+      let currentIntact = 0;
+      const moveScale = intactRatioBefore < 0.06 ? (0.38 + (intactRatioBefore / 0.06) * 0.62) : 1.0;
+      cellIntactCount.fill(0);
+
+      for (let i = 0; i < bodyCount; i++) {
+        const st = stateData[i];
+        if (st > 0.0) {
+          if (st < 1.0) {
+            const next = st + dt * ptSpeed[i] * moveScale;
+            stateData[i] = next >= 1.0 ? 1.0 : next;
+            anyMoving = true;
+            stateChanged = true;
+          }
+        } else {
+          const cid = ptCellIdx[i];
+          const e = cellErosion[cid];
+          const th = ptThreshold[i];
+          if (activeErosion && e >= th) {
+            stateData[i] = 0.0005;
+            newlyShed++;
+            if (newlyShed <= 16) {
+              const off = i * STATIC_FLOATS;
+              const vx = mvMat[0] * staticData[off] + mvMat[4] * staticData[off + 1] + mvMat[8] * staticData[off + 2] + mvMat[12];
+              shedPanSum += Math.max(-0.8, Math.min(0.8, vx * 0.45));
+              heightSum += Math.max(0, Math.min(1, (staticData[off + 1] - FLOOR_Y) / sculptHeight));
+            }
+            anyMoving = true;
+            stateChanged = true;
+          } else {
+            currentIntact++;
+            cellIntactCount[cid]++;
+            const diff = th - e;
+            const nextSt = diff < 0.16 ? -(1.0 - diff / 0.16) : 0.0;
+            if (nextSt !== st) {
+              stateData[i] = nextSt;
+              stateChanged = true;
+            }
+          }
+        }
+      }
+
+      intactCount = currentIntact;
+      hasMovingPoints = anyMoving;
+
+      if (newlyShed > 0) {
+        const div = Math.min(16, newlyShed);
+        SoundEngine.playErosion(shedPanSum / div, newlyShed, heightSum / div, intactRatioBefore);
+      }
+
+      if (nowTime - lastSupportAt > 350) {
+        lastSupportAt = nowTime;
+        updateCellSupport();
+        syncOccluder();
+      }
+
+      if (intactCount === 0 && !anyMoving && !isDead) {
+        isDead = true;
+        diedAt = Date.now();
+        audioBtn.style.display = 'none';
+        syncOccluder();
+        persistState();
+        updateStamp();
+      }
     }
 
+    if (!isDead && activeErosion && nowTime - lastPersistAt > 2500) {
+      lastPersistAt = nowTime;
+      persistState();
+    }
+
+    const intactRatio = intactCount / Math.max(1, bodyCount);
+
+    // -----------------------------------------------------------------------
+    // Render
+    // -----------------------------------------------------------------------
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 1) 展示室の床と接地影（背面カリング有効で裏面遮蔽を防止）
+    // 1. Ground shadow
     gl.useProgram(floorProg);
     gl.enable(gl.CULL_FACE);
-    gl.uniformMatrix4fv(fUniforms.mv, false, mvMat);
-    gl.uniformMatrix4fv(fUniforms.proj, false, projMat);
-    gl.uniform1f(fUniforms.massRatio, massRatio);
-    gl.uniform1f(fUniforms.rubbleRatio, rubbleRatio);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.uniformMatrix4fv(fU.mv, false, mvMat);
+    gl.uniformMatrix4fv(fU.proj, false, projMat);
+    gl.uniform1f(fU.intactRatio, intactRatio);
+    gl.uniform1f(fU.coalesce, coalesce);
 
     gl.enableVertexAttribArray(0);
-    gl.disableVertexAttribArray(1);
-    gl.disableVertexAttribArray(2);
-    gl.disableVertexAttribArray(3);
-    gl.disableVertexAttribArray(4);
-    gl.disableVertexAttribArray(5);
-
+    for (let a = 1; a < 5; a++) gl.disableVertexAttribArray(a);
     gl.bindBuffer(gl.ARRAY_BUFFER, floorVbo);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // 2) 石彫本体・崩落石片・堆積瓦礫
-    gl.useProgram(stoneProg);
-    gl.uniformMatrix4fv(sUniforms.mv, false, mvMat);
-    gl.uniformMatrix4fv(sUniforms.proj, false, projMat);
+    if (intactCount > 0 || hasMovingPoints) {
+      // 2. Mesh occluder (engaged once opening coalescence settles)
+      if (prevOccAliveCount > 0 && coalesce > 0.88) {
+        gl.useProgram(occProg);
+        gl.disable(gl.CULL_FACE);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.5, 1.5);
+        gl.uniformMatrix4fv(oU.mv, false, mvMat);
+        gl.uniformMatrix4fv(oU.proj, false, projMat);
 
-    for (let a = 0; a < 6; a++) gl.enableVertexAttribArray(a);
+        gl.enableVertexAttribArray(0);
+        gl.enableVertexAttribArray(1);
+        gl.enableVertexAttribArray(2);
+        gl.disableVertexAttribArray(3);
+        gl.disableVertexAttribArray(4);
 
-    if (intactPtr > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, occStaticVbo);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, occAliveVbo);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, occTriCount * 3);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+
+      // 3. Coordinate point cloud
+      gl.useProgram(ptProg);
       gl.disable(gl.CULL_FACE);
-      bindStoneVbo(intactVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, intactData.subarray(0, intactPtr));
-      gl.drawArrays(gl.TRIANGLES, 0, intactPtr / FLOATS_PER_VERT);
-    }
+      gl.uniformMatrix4fv(pU.mv, false, mvMat);
+      gl.uniformMatrix4fv(pU.proj, false, projMat);
+      gl.uniform1f(pU.dpr, currentDpr);
+      gl.uniform1f(pU.refDist, baseCamDist);
+      gl.uniform1f(pU.coalesce, coalesce);
+      gl.uniform1f(pU.time, elapsedVisible);
 
-    if (dynPtr > 0) {
-      gl.enable(gl.CULL_FACE);
-      bindStoneVbo(dynVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, dynData.subarray(0, dynPtr));
-      gl.drawArrays(gl.TRIANGLES, 0, dynPtr / FLOATS_PER_VERT);
-    }
+      const staticStride = STATIC_FLOATS * 4;
+      gl.bindBuffer(gl.ARRAY_BUFFER, staticVbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, staticStride, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, staticStride, 3 * 4);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 3, gl.FLOAT, false, staticStride, 6 * 4);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 3, gl.FLOAT, false, staticStride, 9 * 4);
 
-    if (settledCount > 0) {
-      gl.enable(gl.CULL_FACE);
-      bindStoneVbo(settledVbo);
-      gl.drawArrays(gl.TRIANGLES, 0, settledCount * PRISM_VERTS);
+      gl.bindBuffer(gl.ARRAY_BUFFER, stateVbo);
+      if (stateChanged) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, stateData);
+      }
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 1, gl.FLOAT, false, 0, 0);
+
+      if (intactCount > 0) {
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.uniform1f(pU.pass, 0.0);
+        gl.drawArrays(gl.POINTS, 0, bodyCount);
+      }
+
+      if (hasMovingPoints) {
+        gl.depthMask(false);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniform1f(pU.pass, 1.0);
+        gl.drawArrays(gl.POINTS, 0, bodyCount);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
     }
   }
 
